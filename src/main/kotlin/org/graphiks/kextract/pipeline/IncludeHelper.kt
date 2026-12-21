@@ -48,6 +48,16 @@ class IncludeHelper {
         frameworkPaths = paths
     }
 
+    /** Reference-pass copy: include rules and framework paths only, never dump state. */
+    fun copy(): IncludeHelper {
+        val result = IncludeHelper()
+        includesSymbolNamesByKind.forEach { (kind, names) ->
+            names.forEach { name -> result.addSymbol(kind, name) }
+        }
+        result.frameworkPaths = frameworkPaths
+        return result
+    }
+
     fun addSymbol(kind: IncludeKind, symbolName: String) {
         includesSymbolNamesByKind.getOrPut(kind) { mutableSetOf() }.add(symbolName)
     }
