@@ -1,5 +1,6 @@
 package org.graphiks.kextract.integration
 
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FreeSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
@@ -9,21 +10,51 @@ import org.graphiks.kextract.pipeline.NameMangler
 import java.nio.file.Files
 
 class AppendSplitIntegrationTest : FreeSpec({
+    fun referenceRoot(
+        parsed: org.graphiks.kextract.Declaration.Scoped,
+        appendFunctions: Set<String>,
+        appendVars: Set<String>,
+    ): org.graphiks.kextract.Declaration.Scoped {
+        val members = parsed.members().filterNot { member ->
+            (member is org.graphiks.kextract.Declaration.Function && member.name() in appendFunctions) ||
+                (member is org.graphiks.kextract.Declaration.Variable && member.name() in appendVars)
+        }
+        return org.graphiks.kextract.Declaration.toplevel(parsed.pos(), *members.toTypedArray()).also { root ->
+            parsed.attributes().forEach { root.addAttribute(it) }
+        }
+    }
+
     fun generate(
         source: String,
         appendFunctions: Set<String> = emptySet(),
         appendVars: Set<String> = emptySet(),
+        splitOutput: Boolean = true,
+        multiplatform: Boolean = false,
+        useInitMethod: Boolean = false,
     ): Map<String, String> {
         val tmp = Files.createTempFile("kextract_append_split_", ".h")
         return try {
             tmp.toFile().writeText(source)
-            val parsed = KextractTool.parse(listOf(tmp.toString()))
-            val mangled = NameMangler("Sample.h").scan(parsed)
+            // Reference first: parse the same header once, drop append members, generate
+            // the reference files with empty append sets.
+            val referenceFiles = if (appendFunctions.isNotEmpty() || appendVars.isNotEmpty()) {
+                val referenceParsed = KextractTool.parse(listOf(tmp.toString()))
+                KotlinGenerator().generate(
+                    NameMangler("Sample.h").scan(referenceRoot(referenceParsed, appendFunctions, appendVars)),
+                    "Sample.h", "test", splitOutput = splitOutput,
+                    useInitMethod = useInitMethod, multiplatform = multiplatform,
+                )
+            } else {
+                null
+            }
+            // Actual parsing starts only after that call returns:
+            val actualParsed = KextractTool.parse(listOf(tmp.toString()))
             KotlinGenerator().generate(
-                mangled, "Sample.h", "test",
-                splitOutput = true,
-                appendFunctions = appendFunctions,
-                appendVars = appendVars,
+                NameMangler("Sample.h").scan(actualParsed),
+                "Sample.h", "test", splitOutput = splitOutput,
+                useInitMethod = useInitMethod, multiplatform = multiplatform,
+                appendFunctions = appendFunctions, appendVars = appendVars,
+                referenceFiles = referenceFiles,
             )
                 .associate { it.getPath().toString() to it.contents }
         } finally {
@@ -126,5 +157,96 @@ class AppendSplitIntegrationTest : FreeSpec({
                 "appendedFunction0", "appendedGlobal0", "appendedFunction1", "appendedGlobal1",
             )
         files.getValue("test/functions/SampleFunctions.kt") shouldContain "fun mainFunction("
+    }
+
+    "unknown append function is an error" {
+        shouldThrow<IllegalArgumentException> {
+            generate("void known(void);", appendFunctions = setOf("missing"))
+        }.message shouldContain "missing"
+    }
+
+    "unknown append var is an error" {
+        shouldThrow<IllegalArgumentException> {
+            generate("int knownGlobal;", appendVars = setOf("missingGlobal"))
+        }.message shouldContain "missingGlobal"
+    }
+
+    "append options reject wrong declaration kinds" {
+        shouldThrow<IllegalArgumentException> {
+            generate("int value;", appendFunctions = setOf("value"))
+        }.message shouldContain "value"
+        shouldThrow<IllegalArgumentException> {
+            generate("void value(void);", appendVars = setOf("value"))
+        }.message shouldContain "value"
+    }
+
+    "append options require split output" {
+        shouldThrow<IllegalArgumentException> {
+            generate("void known(void);", appendFunctions = setOf("known"), splitOutput = false)
+        }.message shouldContain "split"
+    }
+
+    "append options reject multiplatform generation" {
+        shouldThrow<IllegalArgumentException> {
+            generate("void known(void);", appendFunctions = setOf("known"), multiplatform = true)
+        }.message shouldContain "multiplatform"
+    }
+
+    "append options reject use init method" {
+        shouldThrow<IllegalArgumentException> {
+            generate("void known(void);", appendFunctions = setOf("known"), useInitMethod = true)
+        }.message shouldContain "useInitMethod"
+    }
+
+    "append options require reference files" {
+        val tmp = Files.createTempFile("kextract_append_missing_reference_", ".h")
+        try {
+            tmp.toFile().writeText("void visible(void);")
+            val mangled = NameMangler("Sample.h").scan(KextractTool.parse(listOf(tmp.toString())))
+            shouldThrow<IllegalArgumentException> {
+                KotlinGenerator().generate(
+                    mangled, "Sample.h", "test", splitOutput = true,
+                    appendFunctions = setOf("visible"),
+                )
+            }.message shouldContain "referenceFiles"
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
+
+    "append options reject unexpected reference files" {
+        val tmp = Files.createTempFile("kextract_append_unexpected_reference_", ".h")
+        try {
+            tmp.toFile().writeText("void visible(void);")
+            val mangled = NameMangler("Sample.h").scan(KextractTool.parse(listOf(tmp.toString())))
+            shouldThrow<IllegalArgumentException> {
+                KotlinGenerator().generate(
+                    mangled, "Sample.h", "test", splitOutput = true, referenceFiles = emptyList(),
+                )
+            }.message shouldContain "referenceFiles"
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
+
+    "differential guard rejects first availability introduction" {
+        shouldThrow<IllegalArgumentException> {
+            generate(
+                "void visible(void);\n" +
+                    "void inserted(void) __attribute__((availability(macos, introduced = 10.0)));",
+                appendFunctions = setOf("inserted"),
+            )
+        }.message shouldContain "append"
+    }
+
+    "differential guard accepts existing availability opt in" {
+        val visible = "void visible(void) __attribute__((availability(macos, introduced = 10.0)));"
+        val baseline = generate(visible)
+        val appended = generate(
+            visible + "\nvoid inserted(void) __attribute__((availability(macos, introduced = 10.0)));",
+            appendFunctions = setOf("inserted"),
+        )
+        baseline.forEach { (path, contents) -> appended.getValue(path) shouldBe contents }
+        (appended.keys - baseline.keys) shouldBe setOf("test/functions/SampleFunctionsAppend.kt")
     }
 })
