@@ -5,6 +5,7 @@ import io.kotest.core.spec.style.FreeSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import org.graphiks.kextract.kotlin.models.KotlinSourceFile
+import java.nio.file.Path
 
 class AppendSplitStabilityTest : FreeSpec({
     fun file(
@@ -18,6 +19,9 @@ class AppendSplitStabilityTest : FreeSpec({
     fun check(reference: List<KotlinSourceFile>, actual: List<KotlinSourceFile>) =
         checkAppendSplitStability(reference, actual, "Sample_h", "Sample", "test")
 
+    fun path(vararg segments: String): String =
+        Path.of(segments.first(), *segments.drop(1).toTypedArray()).toString()
+
     val root = file(className = "Sample_h")
     val positional = file(className = "SampleFunctions", subDirectory = "functions")
     val types = file(className = "SampleTypes", subDirectory = "types")
@@ -26,25 +30,25 @@ class AppendSplitStabilityTest : FreeSpec({
     "stability guard rejects a missing reference file" {
         shouldThrow<IllegalArgumentException> {
             check(listOf(root, positional), listOf(root))
-        }.message shouldContain "test/functions/SampleFunctions.kt"
+        }.message shouldContain path("test", "functions", "SampleFunctions.kt")
     }
 
     "stability guard rejects duplicate paths" {
         shouldThrow<IllegalArgumentException> {
             check(listOf(root, root), listOf(root))
-        }.message shouldContain "test/Sample_h.kt"
+        }.message shouldContain path("test", "Sample_h.kt")
         shouldThrow<IllegalArgumentException> {
             check(listOf(root), listOf(root, root))
-        }.message shouldContain "test/Sample_h.kt"
+        }.message shouldContain path("test", "Sample_h.kt")
     }
 
     "stability guard rejects changed root and positional files" {
         shouldThrow<IllegalArgumentException> {
             check(listOf(root, positional), listOf(root.copy(contents = "// changed\n"), positional))
-        }.message shouldContain "test/Sample_h.kt"
+        }.message shouldContain path("test", "Sample_h.kt")
         shouldThrow<IllegalArgumentException> {
             check(listOf(root, positional), listOf(root, positional.copy(contents = "// changed\n")))
-        }.message shouldContain "test/functions/SampleFunctions.kt"
+        }.message shouldContain path("test", "functions", "SampleFunctions.kt")
     }
 
     "stability guard allows name keyed content changes" {
@@ -64,7 +68,7 @@ class AppendSplitStabilityTest : FreeSpec({
                 listOf(root, positional),
                 listOf(root, positional, positional.copy(className = "SampleFunctions_1")),
             )
-        }.message shouldContain "test/functions/SampleFunctions_1.kt"
+        }.message shouldContain path("test", "functions", "SampleFunctions_1.kt")
     }
 
     "stability guard rejects wrong append package root and directory" {
@@ -76,7 +80,7 @@ class AppendSplitStabilityTest : FreeSpec({
                     file(pathPackage = "other", className = "SampleFunctionsAppend", subDirectory = "functions"),
                 ),
             )
-        }.message shouldContain "other/functions/SampleFunctionsAppend.kt"
+        }.message shouldContain path("other", "functions", "SampleFunctionsAppend.kt")
         shouldThrow<IllegalArgumentException> {
             check(
                 listOf(root, positional),
@@ -89,7 +93,7 @@ class AppendSplitStabilityTest : FreeSpec({
                     ),
                 ),
             )
-        }.message shouldContain "jvmMain/kotlin/test/functions/SampleFunctionsAppend.kt"
+        }.message shouldContain path("jvmMain", "kotlin", "test", "functions", "SampleFunctionsAppend.kt")
         shouldThrow<IllegalArgumentException> {
             check(
                 listOf(root, positional),
@@ -98,7 +102,7 @@ class AppendSplitStabilityTest : FreeSpec({
                     file(className = "SampleFunctionsAppend", subDirectory = "types"),
                 ),
             )
-        }.message shouldContain "test/types/SampleFunctionsAppend.kt"
+        }.message shouldContain path("test", "types", "SampleFunctionsAppend.kt")
     }
 
     "stability guard rejects malformed append names" {
@@ -113,7 +117,7 @@ class AppendSplitStabilityTest : FreeSpec({
                     listOf(root, positional),
                     listOf(root, positional, file(className = name, subDirectory = "functions")),
                 )
-            }.message shouldContain "test/functions/$name.kt"
+            }.message shouldContain path("test", "functions", "$name.kt")
         }
     }
 
@@ -124,7 +128,7 @@ class AppendSplitStabilityTest : FreeSpec({
                     listOf(root, positional),
                     listOf(root, positional, positional.copy(className = name)),
                 )
-            }.message shouldContain "test/functions/$name.kt"
+            }.message shouldContain path("test", "functions", "$name.kt")
         }
     }
 })

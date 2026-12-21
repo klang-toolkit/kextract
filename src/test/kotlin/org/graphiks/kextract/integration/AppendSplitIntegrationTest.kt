@@ -56,7 +56,7 @@ class AppendSplitIntegrationTest : FreeSpec({
                 appendFunctions = appendFunctions, appendVars = appendVars,
                 referenceFiles = referenceFiles,
             )
-                .associate { it.getPath().toString() to it.contents }
+                .associate { it.getPath().toString().replace('\\', '/') to it.contents }
         } finally {
             Files.deleteIfExists(tmp)
         }
@@ -66,13 +66,16 @@ class AppendSplitIntegrationTest : FreeSpec({
         requireNotNull(object {}.javaClass.getResource("/append-split-golden/$path")).readText()
 
     fun normalizeGenerated(text: String): String =
-        text.replace(Regex("[ \\t]+$", RegexOption.MULTILINE), "")
+        text.replace("\r\n", "\n")
+            .replace(Regex("[ \\t]+$", RegexOption.MULTILINE), "")
             .replace(Regex("\\n+$"), "\n")
 
     fun functions(start: Int, end: Int): String =
         (start until end).joinToString("\n") { "void f$it(void);" }
 
     "golden base output matches full paths and normalized bytes" {
+        normalizeGenerated("package test\r\n\r\nval value = 1  \r\n") shouldBe
+            "package test\n\nval value = 1\n"
         val source = "void f0(void);\nvoid f1(void);\nint global0;\nvoid f2(void);"
         generate(source).mapValues { normalizeGenerated(it.value) } shouldBe mapOf(
             "test/Sample_h.kt" to normalizeGenerated(golden("test/Sample_h.kt")),

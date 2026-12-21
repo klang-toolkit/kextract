@@ -214,6 +214,9 @@ class AppendPipelineIntegrationTest : FreeSpec({
             paths.filter { it.toString().endsWith(".kt") }.count().toInt()
         }
 
+    fun isAppendFile(path: Path): Boolean =
+        path.toString().replace('\\', '/').endsWith("functions/SampleFunctionsAppend.kt")
+
     fun parseFresh(
         header: Path,
         clangArgs: List<String> = emptyList(),
@@ -234,11 +237,12 @@ class AppendPipelineIntegrationTest : FreeSpec({
             }
         }
         try {
+            // Positive control: the no-file assertion below must not be vacuous on Windows.
+            isAppendFile(Path.of("C:\\temp\\functions\\SampleFunctionsAppend.kt")) shouldBe true
             result.exit shouldBe KextractTool.FAILURE
             result.errors shouldContain "hidden"
             Files.walk(result.outputDir).use { paths ->
-                paths.filter { it.toString().endsWith("functions/SampleFunctionsAppend.kt") }
-                    .count() shouldBe 0
+                paths.filter(::isAppendFile).count() shouldBe 0
             }
         } finally {
             result.cleanup()
