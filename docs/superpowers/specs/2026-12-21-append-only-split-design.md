@@ -1,7 +1,8 @@
 # Append-only JVM split design
 
 **Date:** 2026-12-21
-**Base:** `e1d922eefb6b65887c6cc4bd98370ad2d7ba8b45`
+**Original base:** `e1d922eefb6b65887c6cc4bd98370ad2d7ba8b45`
+**Current rebase base:** `b27b562936d6f980eb9cb138fac3aa97305c9930`
 **Branch:** `feat/append-only-split`
 **Revision:** 5 — precomputed reference files and reference-first orchestration
 
@@ -114,8 +115,8 @@ Use TDD and subagent reviews. Tests cover:
 8. Captured-logger tests proving no duplicated diagnostics, independent error gating, no false `SUCCESS`, reference failure before actual parsing, and actual-only include dumping.
 9. All spec path/content guard cases and API rejection cases, including duplicate paths, malformed append names, wrong package/root/subdirectory/full path, missing files, and changed root/positional contents.
 10. CLI repeatability, active include filters, mixed declaration order, reversed sets, and the package-qualified path `org/graphiks/kffi/objc/functions/...`.
-11. Focused tests plus the full suite. Authoritative baseline XML and SHA-256 manifest live in git-ignored `build/append-split-baseline-xml` and `build/append-split-baseline-xml-sha256.txt`. Baseline: 568 tests, 9 pre-existing `_xlocale has no Clang size` failures in `ObjCGeneratorTest`, 4 skipped.
-12. XML comparison verifies the baseline manifest, normalizes JUnit trailing `()`, preserves duplicate testcase identities as multisets, checks expected classes for new tests, rejects unexpected final-only identities, and compares every baseline outcome/message. The expected final total is computed as `568 + len(NEW)`; any fix-wave test requires updating `NEW` before running the comparison.
+11. Focused tests plus the full suite. Authoritative rebase baseline XML and SHA-256 manifest live in git-ignored `build/append-split-rebase-baseline-xml` and `build/append-split-rebase-baseline-xml-sha256.txt`. Baseline at `b27b562`: 576 tests, 9 pre-existing `_xlocale has no Clang size` failures in `ObjCGeneratorTest`, 4 skipped. The original `e1d922e` 568-test XML and manifests are pre-rebase historical evidence only.
+12. XML comparison verifies the rebase baseline manifest, normalizes JUnit trailing `()`, preserves duplicate testcase identities as multisets, checks expected classes for new tests, rejects unexpected final-only identities, and compares every baseline outcome/message. The expected final total is computed as `576 + len(NEW)`; with the rebase regression, `len(NEW) = 36` and the target is 612. Any further fix-wave test requires updating `NEW` before running the comparison.
 
 RED evidence is staged: characterization tests run before new APIs exist; append tests first fail compilation, then fail behaviorally after signatures/forwarding are added but before emission is implemented; validation, differential, pipeline, and CLI tests each have their own RED run.
 
