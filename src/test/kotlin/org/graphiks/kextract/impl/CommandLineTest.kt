@@ -252,4 +252,62 @@ class CommandLineTest {
         assertContains(jvm, "System.loadLibrary(\"jvm_name\")")
         assertFalse(jvm.contains("System.loadLibrary(\"platform_name\")"))
     }
+
+    @Test
+    fun `append options route repeated functions and vars with active includes`() {
+        val header = tempDir.resolve("cli-append.h").also {
+            Files.writeString(
+                it,
+                """
+                    void visible(void);
+                    void inserted(void);
+                    void insertedSecond(void);
+                    int insertedGlobal;
+                    int insertedGlobalSecond;
+                """.trimIndent(),
+            )
+        }
+        val output = tempDir.resolve("generated-append")
+        val logger = Logger(
+            PrintWriter(ByteArrayOutputStream(), true),
+            PrintWriter(ByteArrayOutputStream(), true),
+        )
+
+        KextractCommand(logger).main(
+            listOf(
+                "--split-output",
+                "--target-package", "org.graphiks.kffi.objc",
+                "--include-function", "visible",
+                "--include-function", "inserted",
+                "--include-function", "insertedSecond",
+                "--include-var", "insertedGlobal",
+                "--include-var", "insertedGlobalSecond",
+                "--append-function", "insertedSecond",
+                "--append-function", "inserted",
+                "--append-var", "insertedGlobalSecond",
+                "--append-var", "insertedGlobal",
+                "--output", output.toString(),
+                header.toString(),
+            ),
+        )
+
+        val appendFile = output.resolve("org/graphiks/kffi/objc/functions/cli_appendFunctionsAppend.kt")
+        assertTrue(Files.isRegularFile(appendFile), "expected append file $appendFile")
+        val appendOrder = Regex("(?m)^(?:fun|var) (inserted[A-Za-z]*)")
+            .findAll(Files.readString(appendFile))
+            .map { it.groupValues[1] }
+            .toList()
+        assertEquals(
+            listOf("inserted", "insertedSecond", "insertedGlobal", "insertedGlobalSecond"),
+            appendOrder,
+        )
+
+        val mainContents = Files.readString(
+            output.resolve("org/graphiks/kffi/objc/functions/cli_appendFunctions.kt")
+        )
+        assertContains(mainContents, "visible")
+        listOf("inserted", "insertedSecond", "insertedGlobal", "insertedGlobalSecond").forEach { name ->
+            assertFalse(mainContents.contains(name), "main file must not contain append name $name")
+        }
+    }
 }

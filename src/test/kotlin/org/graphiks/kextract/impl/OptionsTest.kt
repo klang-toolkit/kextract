@@ -19,6 +19,8 @@ class OptionsTest {
         assertTrue(options.libraries.isEmpty())
         assertTrue(options.jvmNativeLibraries.isEmpty())
         assertNull(options.sharedClassName)
+        assertTrue(options.appendFunctions.isEmpty())
+        assertTrue(options.appendVars.isEmpty())
     }
 
     @Test
@@ -33,7 +35,9 @@ class OptionsTest {
             clangArgs          = listOf("-I/include"),
             libraries          = listOf(lib),
             jvmNativeLibraries = listOf(jvmLib),
-            sharedClassName    = "Symbols"
+            sharedClassName    = "Symbols",
+            appendFunctions    = setOf("f"),
+            appendVars         = setOf("g"),
         )
 
         assertEquals("org.test", options.targetPackage)
@@ -44,6 +48,8 @@ class OptionsTest {
         assertEquals(1, options.libraries.size)
         assertEquals(listOf(jvmLib), options.jvmNativeLibraries)
         assertEquals("Symbols", options.sharedClassName)
+        assertEquals(setOf("f"), options.appendFunctions)
+        assertEquals(setOf("g"), options.appendVars)
     }
 
     @Test

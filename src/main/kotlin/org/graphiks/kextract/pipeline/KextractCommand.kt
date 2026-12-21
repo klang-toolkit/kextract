@@ -98,6 +98,15 @@ class KextractCommand(private val logger: Logger) : CliktCommand(name = "kextrac
         help = "Generate a pointer-backed receiver adapter for an included ObjC protocol",
     ).multiple()
 
+    // ── Append-only split routing ────────────────────────────────────────────
+
+    val appendFunctions by option("--append-function", metavar = "NAME",
+        help = "Emit a function in the append-only split pool (repeatable; requires --split-output)"
+    ).multiple()
+    val appendVars by option("--append-var", metavar = "NAME",
+        help = "Emit a variable in the append-only split pool (repeatable; requires --split-output)"
+    ).multiple()
+
     // ── Misc ─────────────────────────────────────────────────────────────────
 
     val dumpIncludes by option("--dump-includes", metavar = "FILE",
@@ -271,6 +280,8 @@ class KextractCommand(private val logger: Logger) : CliktCommand(name = "kextrac
             allowNonVoidCallbacks = allowNonVoidCallbacks,
             restrictToHeaderPaths = restrictToHeaderPaths,
             objcProtocolReceivers = objcProtocolReceivers.toSet(),
+            appendFunctions      = appendFunctions.toSet(),
+            appendVars           = appendVars.toSet(),
         )
 
         val exitCode = KextractTool(logger).runGeneration(headers, options)

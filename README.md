@@ -62,11 +62,39 @@ kextract [OPTIONS] headers...
 | `--include-objc-class <name>` | | Include a specific ObjC class |
 | `--include-objc-protocol <name>` | | Include a specific ObjC protocol |
 | `--include-objc-category `*`ClassName_CategoryName`* | | Include a specific ObjC category |
+| `--split-output` | | Generate one file per ObjC class + separate files for enums/options/types; required by `--append-function`/`--append-var` |
+| `--append-function <name>` | | Route an included function to the append-only split pool (repeatable; requires `--split-output`) |
+| `--append-var <name>` | | Route an included variable to the append-only split pool (repeatable; requires `--split-output`) |
 | `--help` | `-h` | Print help and exit |
 | `--version` | `-V` | Print version and exit |
 
 GNU-style concatenated options (`-DFOO=1`, `-I/path`) are accepted.  
 Argument files (`@args.txt`) are supported — one argument per line, `#` comments allowed.
+
+### Append-only split output
+
+With `--split-output`, top-level functions and variables are emitted into positional batch files (`<Header>Functions.kt`, `<Header>Functions_1.kt`, …, 300 declarations per file), so inserting one declaration can move later declarations to different files. `--append-function <name>` and `--append-var <name>` (both repeatable) route specific declarations into a dedicated append-only pool — `<Header>FunctionsAppend.kt`, `<Header>FunctionsAppend_1.kt`, and so on — instead of the positional main pool. Include options select which declarations are emitted; append options only route already-selected declarations, and they require `--split-output`.
+
+```sh
+kextract --split-output \
+  --target-package test \
+  --include-function inserted \
+  --append-function inserted \
+  Sample.h
+```
+
+The stability contract:
+
+- Append-pool members retain their relative AST order; set iteration order never controls emission. Functions and variables share one independent append counter of 300 declarations per append file. Crossing a 300 boundary can move later append-pool members between append files; the main pool and its counters are unaffected.
+- When either append set is non-empty, kextract performs two independent parses and generation passes: a reference pass (append-listed declarations removed before filtering, empty append sets) and — only after reference success — the actual pass with append deferral. Without append options there is no double parsing or generation.
+- Only precomputed, immutable reference `KotlinSourceFile` values cross into the actual generator, never AST or type nodes.
+- The differential guard compares the reference root file and positional function files against the actual output by full path and content. Only canonical append files (`<Header>FunctionsAppend.kt`, `<Header>FunctionsAppend_<N>.kt`) at their exact full paths may be added. Other reference files, including name-keyed ones, must remain present but their contents are not byte-pinned.
+- Unknown names, wrong declaration kinds, and names removed by filters are generation errors, not silent no-ops. Append options are rejected for multiplatform generation (`--multiplatform`) and for `--init-method` (`useInitMethod`).
+- Reference diagnostics are buffered and checked independently; actual parsing starts only after the reference pass succeeds, and a reference failure is reported once through the user logger.
+- Direct `KotlinGenerator` callers that pass append options must independently preprocess (remove the append members) and generate the reference files first, then pass them as `referenceFiles`; the kextract CLI performs this orchestration automatically.
+- Appended default parameters preserve existing Kotlin no-append source calls, but the changed generator JVM descriptors carry no Java source or binary compatibility promise.
+
+This contract guards positional stability for emitted declarations; it is not a claim of unqualified whole-tree byte identity, and real-world kffi acceptance remains unverified until the separately authorized follow-up.
 
 ### KMP/JVM native library bootstrap
 
