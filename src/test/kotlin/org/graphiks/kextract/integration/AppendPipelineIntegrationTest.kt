@@ -556,4 +556,58 @@ class AppendPipelineIntegrationTest : FreeSpec({
             Files.deleteIfExists(dumpFile)
         }
     }
+
+    "append and header path restriction share all header roots across passes" {
+        val rootDir = Files.createTempDirectory("kextract-append-roots")
+        val outputDir = Files.createTempDirectory("kextract-append-pipeline-out")
+        try {
+            // Three distinct parent directories: both the reference and the actual pass
+            // must derive their SourcePathFilter roots from every input header, so the
+            // second header stays visible and only the external header is dropped.
+            val firstDir = Files.createDirectories(rootDir.resolve("first"))
+            val secondDir = Files.createDirectories(rootDir.resolve("second"))
+            val externalDir = Files.createDirectories(rootDir.resolve("external"))
+            val externalHeader = externalDir.resolve("External.h")
+            externalHeader.toFile().writeText("void externalHidden(void);\n")
+            val firstHeader = firstDir.resolve("First.h")
+            firstHeader.toFile().writeText(
+                "#include \"../external/External.h\"\nvoid firstVisible(void);\n",
+            )
+            val secondHeader = secondDir.resolve("Second.h")
+            secondHeader.toFile().writeText("void secondVisible(void);\nvoid secondAppend(void);\n")
+            val errors = ByteArrayOutputStream()
+            val logger = Logger(
+                PrintWriter(ByteArrayOutputStream(), true),
+                PrintWriter(errors, true),
+            )
+            val options = Options(
+                outputDir = outputDir.toString(),
+                targetPackage = "test",
+                splitOutput = true,
+                restrictToHeaderPaths = true,
+                appendFunctions = setOf("secondAppend"),
+            )
+            val exit = KextractTool(logger).runGeneration(
+                listOf(firstHeader.toString(), secondHeader.toString()),
+                options,
+            )
+            exit shouldBe KextractTool.SUCCESS
+            val generated = Files.walk(outputDir).use { paths ->
+                paths.filter { it.toString().endsWith(".kt") }
+                    .map { path -> path.fileName.toString() to path.toFile().readText() }
+                    .toList()
+            }
+            val mainText = generated.filterNot { (name, _) -> name.contains("Append") }
+                .joinToString("\n") { (_, contents) -> contents }
+            val appendText = generated.filter { (name, _) -> name.contains("Append") }
+                .joinToString("\n") { (_, contents) -> contents }
+            mainText shouldContain "firstVisible"
+            mainText shouldContain "secondVisible"
+            appendText shouldContain "secondAppend"
+            generated.forEach { (_, contents) -> contents shouldNotContain "externalHidden" }
+        } finally {
+            rootDir.toFile().deleteRecursively()
+            outputDir.toFile().deleteRecursively()
+        }
+    }
 })
