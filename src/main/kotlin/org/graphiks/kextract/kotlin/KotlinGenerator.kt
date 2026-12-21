@@ -85,6 +85,8 @@ class KotlinGenerator {
         multiplatform: Boolean = false,
         callbackBindings: ValidatedCallbackBindings = ValidatedCallbackBindings.EMPTY,
         objcProtocolReceivers: Set<String> = emptySet(),
+        appendFunctions: Set<String> = emptySet(),
+        appendVars: Set<String> = emptySet(),
     ): List<KotlinSourceFile> = generateWithJvmNativeBundle(
         scoped,
         headerName,
@@ -101,6 +103,8 @@ class KotlinGenerator {
         objcProtocolReceivers,
         libraries,
         KotlinJvmNativeBundleIndex(emptyList()),
+        appendFunctions,
+        appendVars,
     )
 
     internal fun generateWithJvmNativeBundle(
@@ -119,6 +123,8 @@ class KotlinGenerator {
         objcProtocolReceivers: Set<String> = emptySet(),
         jvmNativeLibraries: List<Options.Library>,
         jvmNativeBundleIndex: KotlinJvmNativeBundleIndex,
+        appendFunctions: Set<String> = emptySet(),
+        appendVars: Set<String> = emptySet(),
     ): List<KotlinSourceFile> {
         val className = sanitizeClassName(headerName)
         if (multiplatform) {
@@ -162,6 +168,8 @@ class KotlinGenerator {
         val toplevel = KotlinToplevelBuilder(
             targetPackage, className, headerName, libraries, useSystemLoadLibrary, splitOutput, variadicArgs,
             win32Mode, dllMap, useInitMethod, objcProtocolReceivers,
+            appendFunctions,
+            appendVars,
         )
         scoped.accept(toplevel)
         val files = toplevel.getFiles().toMutableList().apply {

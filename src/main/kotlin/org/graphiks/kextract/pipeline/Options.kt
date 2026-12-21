@@ -40,6 +40,8 @@ data class Options(
     val restrictToHeaderPaths: Boolean = false,
     /** Objective-C protocols for which a pointer-backed receiver adapter is generated. */
     val objcProtocolReceivers: Set<String> = emptySet(),
+    val appendFunctions: Set<String> = emptySet(),
+    val appendVars: Set<String> = emptySet(),
 ) {
     /** A shared library descriptor. */
     data class Library(val libSpec: String, val specKind: SpecKind) {
