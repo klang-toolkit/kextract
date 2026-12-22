@@ -294,6 +294,9 @@ class KextractTool(private val logger: Logger) {
     private fun evaluateIntegerExpression(expression: String): Long? {
         val cleaned = expression
             .replace(Regex("""/\*.*?\*/"""), "")
+            // Suffixes attachés au littéral (1ULL, 0x8u) : collés aux chiffres, ils
+            // échappent au strip par frontière de mot et faisaient abandonner le repli.
+            .replace(Regex("""(?<=\d)[UuLl]+\b"""), "")
             .replace(Regex("""\b[UuLl]+\b"""), "")
             .trim()
 

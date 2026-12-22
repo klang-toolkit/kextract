@@ -127,5 +127,8 @@ class KmpNativeArrayFieldTest : FreeSpec({
         blasLine shouldContain "4294967296uL"
         val mapReadLine = source.lineSequence().first { it.contains("WGPUBufferUsage_MapRead") }
         mapReadLine shouldContain "1uL"
+        // The prefix constants must be emitted exactly once: the external route
+        // shares the type with the prefix group and must not re-emit it.
+        source.lineSequence().count { it.contains("const val WGPUBufferUsage_MapRead") } shouldBe 1
     }
 })
