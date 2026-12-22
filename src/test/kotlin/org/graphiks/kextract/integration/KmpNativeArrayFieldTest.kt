@@ -62,6 +62,13 @@ class KmpNativeArrayFieldTest : FreeSpec({
         void probeToken(SubmissionToken const * token);
     """.trimIndent()
 
+    val constantHeader = """
+        typedef unsigned long long WGPUFlags;
+        typedef WGPUFlags WGPUBufferUsage;
+        static const WGPUBufferUsage WGPUBufferUsage_MapRead = 1;
+        static const WGPUBufferUsage WGPUNativeBufferUsage_BlasInput = 1ULL << 32;
+    """.trimIndent()
+
     "fixed-size array members are byte-copied in ByReference accessors, not assigned" {
         val source = generate(header, "nativeMain")
         source shouldNotContain "struct.red = "
@@ -85,5 +92,40 @@ class KmpNativeArrayFieldTest : FreeSpec({
         offsetsLine shouldContain "reinterpret<UIntVar>"
         val tokenLine = source.lineSequence().first { it.contains("webgpu.native.probeToken") }
         tokenLine shouldContain "reinterpret<ULongVar>"
+    }
+
+    "JVM and Android actuals byte-copy fixed-size array members, not pointer round-trips" {
+        val jvm = generate(header, "jvmMain")
+        // Scoped to the Pose ByReference block: system structs pulled in by the
+        // standard includes legitimately use pointer accessors.
+        val jvmLines = jvm.lineSequence().toList()
+        val poseStart = jvmLines.indexOfFirst { it.contains(": Pose {") }
+        val poseBlock = jvmLines
+            .slice(poseStart until jvmLines.indexOfFirst { it.contains("class ByValue") && jvmLines.indexOf(it) > poseStart })
+            .joinToString("\n")
+        poseBlock shouldNotContain "mem.readPointer(0uL)"
+        poseBlock shouldNotContain "mem.writePointer(value, 0uL)"
+        poseBlock shouldContain "get() = NativeAddress(handle.rawValue + 0L)"
+        poseBlock shouldContain "mem.writeBytes(bytes, 0u, 0uL, 48uL)"
+        val android = generate(header, "androidMain")
+        android shouldContain "get() = NativeAddress(handle.rawValue + 0L)"
+        android shouldContain "mem.writeBytes(bytes, 0u, 0uL, 48uL)"
+    }
+
+    "flattened array members advance the layout offsets per element" {
+        val jvm = generate(header, "jvmMain")
+        // transform[12] of float at offset 0: elements at 0, 4, ..., 44 — never twice the same.
+        jvm shouldContain "StructField(\"transform\", JvmDowncallEngine.FieldKind.FLOAT32, 0L)"
+        jvm shouldContain "StructField(\"transform\", JvmDowncallEngine.FieldKind.FLOAT32, 44L)"
+    }
+
+    "integer suffixes do not defeat constant folding, and out-of-prefix constants are kept" {
+        val source = generate(constantHeader, "commonMain")
+        // 1ULL << 32 folds despite the suffix, and a constant declared with the
+        // WGPUBufferUsage type but namespaced beyond its prefix is not dropped.
+        val blasLine = source.lineSequence().first { it.contains("WGPUNativeBufferUsage_BlasInput") }
+        blasLine shouldContain "4294967296uL"
+        val mapReadLine = source.lineSequence().first { it.contains("WGPUBufferUsage_MapRead") }
+        mapReadLine shouldContain "1uL"
     }
 })

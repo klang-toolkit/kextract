@@ -25,7 +25,10 @@ class KmpJvmPackedLayoutTest : FreeSpec({
 
         generated.jvm shouldContain "private val mem: MemoryBuffer by lazy { MemoryBuffer(handle, 16uL) }"
         generated.jvm shouldContain "get() = mem.readByte(0uL)"
-        generated.jvm shouldContain "get() = mem.readPointer(1uL)"
+        // int values[2] at packed offset 1: the accessor hands out the storage
+        // address and byte-copies the whole array on assignment.
+        generated.jvm shouldContain "get() = NativeAddress(handle.rawValue + 1L)"
+        generated.jvm shouldContain "mem.writeBytes(bytes, 0u, 1uL, 8uL)"
         generated.jvm shouldContain "get() = PackedLeaf.ByValue(NativeAddress(handle.rawValue + 9L))"
         generated.jvm shouldContain "val bytes = ByteArray(5)"
         generated.jvm shouldContain "mem.writeBytes(bytes, 0u, 9uL, 5uL)"
@@ -77,7 +80,9 @@ class KmpJvmPackedLayoutTest : FreeSpec({
 
         generated.jvm shouldContain "private val mem: MemoryBuffer by lazy { MemoryBuffer(handle, 25uL) }"
         generated.jvm shouldContain "get() = mem.readByte(0uL)"
-        generated.jvm shouldContain "get() = mem.readPointer(1uL)"
+        // Row values[3] (3 × int[2] = 24 bytes) at packed offset 1: same array treatment.
+        generated.jvm shouldContain "get() = NativeAddress(handle.rawValue + 1L)"
+        generated.jvm shouldContain "mem.writeBytes(bytes, 0u, 1uL, 24uL)"
         generated.jvm shouldNotContain "MemoryLayout.sequenceLayout"
         generated.jvm shouldNotContain "java.lang.foreign"
 
@@ -89,21 +94,31 @@ class KmpJvmPackedLayoutTest : FreeSpec({
                 package sample.probe
 
                 import org.graphiks.kffi.MemoryAllocator
+                import org.graphiks.kffi.MemoryBuffer
                 import sample.bindings.PackedTypedefArray
 
                 fun inspectPackedTypedefArray(): LongArray {
                     val allocator = MemoryAllocator()
                     val buffer = allocator.allocateBuffer(25uL)
+                    buffer.writeByte(0x11, 0uL)
                     val record = PackedTypedefArray.ByValue(buffer.handler)
                     record.prefix = 0x11
-                    return longArrayOf(record.prefix.toLong(), buffer.readByte(0uL).toLong())
+                    val payload = allocator.allocateBuffer(24uL)
+                    payload.writeByte(0x33, 0uL)
+                    payload.writeByte(0x44, 23uL)
+                    record.values = payload.handler
+                    return longArrayOf(
+                        record.prefix.toLong(),
+                        buffer.readByte(1uL).toLong(),
+                        buffer.readByte(24uL).toLong(),
+                    )
                 }
                 """.trimIndent(),
             facadeClassName = "ProbeKt",
             methodName = "inspectPackedTypedefArray",
         ) as LongArray
 
-        result.toList() shouldBe listOf(0x11L, 0x11L)
+        result.toList() shouldBe listOf(0x11L, 0x33L, 0x44L)
     }
 
     "packed nested aggregates keep the embedded record at its Clang offset" {

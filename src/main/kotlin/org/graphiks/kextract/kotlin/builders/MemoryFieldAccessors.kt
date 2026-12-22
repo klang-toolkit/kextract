@@ -136,6 +136,18 @@ internal fun emitMemoryFieldAccessors(
 ) {
     val offset = offsetBytes
     when {
+        field.type() is Type.Array && sizeBytes > 0L -> {
+            // A fixed-size array member stores its elements inline: the accessor
+            // hands out the storage address and copies the whole array on assignment.
+            builder.appendLine("get() = $nativeAddress(handle.rawValue + ${offset}L)")
+            builder.appendLine("set(value) {")
+            builder.indent()
+            builder.appendLine("val bytes = ByteArray($sizeBytes)")
+            builder.appendLine("$memoryBuffer(value, ${sizeBytes}uL).readBytes(bytes, 0u, 0uL, ${sizeBytes}uL)")
+            builder.appendLine("mem.writeBytes(bytes, 0u, ${offset}uL, ${sizeBytes}uL)")
+            builder.unindent()
+            builder.appendLine("}")
+        }
         fieldType == cString -> {
             builder.appendLine("get() = mem.readPointer(${offset}uL).takeIf { it.rawValue != 0L }?.let(::$cString)")
             builder.appendLine("set(value) { mem.writePointer(value?.handler ?: $nativeAddress(0L), ${offset}uL) }")
