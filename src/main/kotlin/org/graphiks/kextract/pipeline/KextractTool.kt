@@ -12,7 +12,9 @@ import org.graphiks.kextract.cli.DllMap
 import org.graphiks.kextract.kotlin.KotlinGenerator
 import org.graphiks.kextract.kotlin.KotlinJvmNativeBundleIndex
 import org.graphiks.kextract.kotlin.models.KotlinSourceFile
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PrintWriter
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
@@ -110,15 +112,59 @@ class KextractTool(private val logger: Logger) {
             return OUTPUT_ERROR
         }
 
-        val effectiveClangArgs = withBuiltinResourceDir(options.clangArgs)
-        val decl: Declaration.Scoped = try {
-            Parser(logger).parse("kextract\$tmp.h", generateTmpSource(headers), effectiveClangArgs)
-        } catch (e: Throwable) {
-            logger.err("kextract.parse.failed", e.message ?: "")
-            if (e.cause != null) logger.err("kextract.parse.cause", e.cause!!.message ?: "")
-            if (DEBUG) e.printStackTrace()
+        val appendRequested = options.appendFunctions.isNotEmpty() || options.appendVars.isNotEmpty()
+        try {
+            require(!appendRequested || options.splitOutput) { "--append-function/--append-var require splitOutput" }
+            require(!appendRequested || !options.multiplatform) {
+                "--append-function/--append-var are not supported for multiplatform generation"
+            }
+            require(!appendRequested || !options.useInitMethod) {
+                "--append-function/--append-var are not supported with useInitMethod"
+            }
+        } catch (e: IllegalArgumentException) {
+            logger.err("kextract.generation.failed", e.message ?: "")
             return FAILURE
-        }.withStaticConstDeclarations(headers)
+        }
+        val effectiveClangArgs = withBuiltinResourceDir(options.clangArgs)
+        val referenceFiles: List<KotlinSourceFile>? = if (appendRequested) {
+            val frameworkPaths = resolveFrameworkPaths(options.includeFrameworks)
+            options.includeHelper.setFrameworkPaths(frameworkPaths)
+            val diagnostics = ByteArrayOutputStream()
+            val referenceLogger = Logger(
+                PrintWriter(ByteArrayOutputStream(), true),
+                PrintWriter(diagnostics, true),
+            )
+            val referenceDecl = parseOrLog(headers, effectiveClangArgs, referenceLogger)
+            val files = if (referenceDecl == null) {
+                emptyList()
+            } else {
+                try {
+                    generate(
+                        referenceDecl.withoutAppendMembers(options.appendFunctions, options.appendVars),
+                        headers,
+                        options,
+                        includeHelper = options.includeHelper.copy(),
+                        logger = referenceLogger,
+                        appendFunctions = emptySet(),
+                        appendVars = emptySet(),
+                        referenceFiles = null,
+                    )
+                } catch (e: Exception) {
+                    referenceLogger.err("kextract.generation.failed", e.message ?: "")
+                    emptyList()
+                }
+            }
+            if (referenceLogger.hasErrors() || referenceLogger.hasClangErrors()) {
+                logger.err("kextract.append.reference", diagnostics.toString(Charsets.UTF_8))
+                return FAILURE
+            }
+            files
+        } else {
+            null
+        }
+
+        // Only now parse the actual root with the user logger.
+        val decl = parseOrLog(headers, effectiveClangArgs, logger) ?: return FAILURE
 
         if (DEBUG) {
             System.err.println("Parsed ${decl.members().size} top-level declarations:")
@@ -129,15 +175,19 @@ class KextractTool(private val logger: Logger) {
             logger.warn("kextract.objc.non.macos.warning")
         }
 
-        options.includeHelper.setFrameworkPaths(resolveFrameworkPaths(options.includeFrameworks))
+        if (!appendRequested) {
+            options.includeHelper.setFrameworkPaths(resolveFrameworkPaths(options.includeFrameworks))
+        }
 
         val results: List<KotlinSourceFile> = try {
-            generate(decl, headers, options)
+            generate(decl, headers, options, referenceFiles = referenceFiles)
         } catch (e: Exception) {
             logger.err("kextract.generation.failed", e.message ?: "")
             if (DEBUG) e.printStackTrace()
             return FAILURE
         }
+
+        if (results.isEmpty() && logger.hasErrors()) return FAILURE
 
         if (DEBUG) {
             System.err.println("${results.size} result files:")
@@ -146,6 +196,25 @@ class KextractTool(private val logger: Logger) {
 
         return writeKotlin(results, outputDir)
     }
+
+    // public (not internal): kextract tests reference kmain types without a friend-path.
+    fun parseForGeneration(
+        headers: List<String>,
+        clangArgs: List<String>,
+        logger: Logger,
+    ): Declaration.Scoped = Parser(logger)
+        .parse("kextract\$tmp.h", generateTmpSource(headers), clangArgs)
+        .withStaticConstDeclarations(headers)
+
+    private fun parseOrLog(headers: List<String>, clangArgs: List<String>, logger: Logger): Declaration.Scoped? =
+        try {
+            parseForGeneration(headers, clangArgs, logger)
+        } catch (e: Throwable) {
+            logger.err("kextract.parse.failed", e.message ?: "")
+            if (e.cause != null) logger.err("kextract.parse.cause", e.cause!!.message ?: "")
+            if (DEBUG) e.printStackTrace()
+            null
+        }
 
     private fun resolveFrameworkPaths(names: List<String>): List<Path> {
         if (names.isEmpty()) return emptyList()
@@ -172,7 +241,12 @@ class KextractTool(private val logger: Logger) {
     private fun generate(
         decl: Declaration.Scoped,
         headers: List<String>,
-        options: Options
+        options: Options,
+        includeHelper: IncludeHelper = options.includeHelper,
+        logger: Logger = this.logger,
+        appendFunctions: Set<String> = options.appendFunctions,
+        appendVars: Set<String> = options.appendVars,
+        referenceFiles: List<KotlinSourceFile>? = null,
     ): List<KotlinSourceFile> {
         val headerName = headers.first()
         require(options.multiplatform || options.callbackBindings == null) {
@@ -185,7 +259,7 @@ class KextractTool(private val logger: Logger) {
             "jvmNativeLibraries requires multiplatform generation"
         }
         var d = decl
-        d = IncludeFilter(options.includeHelper).scan(d)
+        d = IncludeFilter(includeHelper).scan(d)
         if (options.restrictToHeaderPaths) {
             val roots = headers.mapNotNull { header ->
                 runCatching { Path.of(header).toAbsolutePath().normalize().parent }.getOrNull()
@@ -231,6 +305,9 @@ class KextractTool(private val logger: Logger) {
             options.objcProtocolReceivers,
             jvmNativeLibraries,
             jvmNativeBundleIndex,
+            appendFunctions,
+            appendVars,
+            referenceFiles,
         )
     }
 

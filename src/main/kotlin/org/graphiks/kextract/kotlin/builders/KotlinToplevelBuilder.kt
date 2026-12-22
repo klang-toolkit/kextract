@@ -28,6 +28,8 @@ class KotlinToplevelBuilder(
     private val dllMap: DllMap? = null,
     private val useInitMethod: Boolean = false,
     private val objcProtocolReceivers: Set<String> = emptySet(),
+    private val appendFunctions: Set<String> = emptySet(),
+    private val appendVars: Set<String> = emptySet(),
 ) : Declaration.Visitor<Unit> {
     private val slots = LinkedHashMap<String, SourceBuilder>()
     private val files = mutableListOf<KotlinSourceFile>()
@@ -88,6 +90,11 @@ class KotlinToplevelBuilder(
     private var _functionBatch: Int = 0
     private var _functionCount: Int = 0
     private val FUNCTIONS_PER_BATCH = 300
+
+    /** Append-pool counterparts of the main counters; shared by functions and variables. */
+    private var _appendFunctionBatch: Int = 0
+    private var _appendFunctionCount: Int = 0
+    private var appendMode: Boolean = false
 
     /**
      * Mutable set of Kotlin signatures already emitted by category extension functions,
@@ -429,13 +436,26 @@ class KotlinToplevelBuilder(
                     )
                 }
                 // Process all members
-                for (d in decl.members()) {
-                    d.accept(this)
+                val deferred = if (decl.kind() == Declaration.Scoped.Kind.TOPLEVEL) {
+                    mutableListOf<Declaration>()
+                } else {
+                    null
+                }
+                for (member in decl.members()) {
+                    if (deferred != null && isAppendMember(member)) deferred.add(member) else member.accept(this)
                 }
                 // After all ObjC classes have been visited, synthesise NSObject if it was
                 // added to _generatedClassNames during the prescan but never visited.
                 if ("NSObject" in _generatedClassNames && !_nsObjectGenerated) {
                     generateNSObjectClass()
+                }
+                if (deferred != null) {
+                    appendMode = true
+                    try {
+                        deferred.forEach { it.accept(this) }
+                    } finally {
+                        appendMode = false
+                    }
                 }
             }
         }
@@ -466,16 +486,41 @@ class KotlinToplevelBuilder(
         }
     }
 
-    override fun visitFunction(decl: Declaration.Function) {
-        if (Skip.isPresent(decl)) return
-        if (splitOutput) {
-            val slotKey = if (_functionBatch == 0) "functions" else "functions$_functionBatch"
-            KotlinHeaderBuilder(getOrCreateSlot(slotKey), this, variadicArgs).visitFunction(decl)
+    private fun isAppendMember(declaration: Declaration): Boolean =
+        (declaration is Declaration.Function && declaration.name() in appendFunctions) ||
+            (declaration is Declaration.Variable && declaration.name() in appendVars)
+
+    private fun functionSlotKey(): String {
+        val batch = if (appendMode) _appendFunctionBatch else _functionBatch
+        return when {
+            appendMode && batch == 0 -> "functionsAppend"
+            appendMode -> "functionsAppend_$batch"
+            batch == 0 -> "functions"
+            else -> "functions$batch"
+        }
+    }
+
+    private fun advanceFunctionBatch() {
+        if (appendMode) {
+            _appendFunctionCount++
+            if (_appendFunctionCount >= FUNCTIONS_PER_BATCH) {
+                _appendFunctionCount = 0
+                _appendFunctionBatch++
+            }
+        } else {
             _functionCount++
             if (_functionCount >= FUNCTIONS_PER_BATCH) {
                 _functionCount = 0
                 _functionBatch++
             }
+        }
+    }
+
+    override fun visitFunction(decl: Declaration.Function) {
+        if (Skip.isPresent(decl)) return
+        if (splitOutput) {
+            KotlinHeaderBuilder(getOrCreateSlot(functionSlotKey()), this, variadicArgs).visitFunction(decl)
+            advanceFunctionBatch()
         } else {
             headerBuilder.visitFunction(decl)
         }
@@ -484,13 +529,8 @@ class KotlinToplevelBuilder(
     override fun visitVariable(decl: Declaration.Variable) {
         if (Skip.isPresent(decl)) return
         if (splitOutput) {
-            val slotKey = if (_functionBatch == 0) "functions" else "functions$_functionBatch"
-            KotlinHeaderBuilder(getOrCreateSlot(slotKey), this, variadicArgs).visitVariable(decl)
-            _functionCount++
-            if (_functionCount >= FUNCTIONS_PER_BATCH) {
-                _functionCount = 0
-                _functionBatch++
-            }
+            KotlinHeaderBuilder(getOrCreateSlot(functionSlotKey()), this, variadicArgs).visitVariable(decl)
+            advanceFunctionBatch()
         } else {
             headerBuilder.visitVariable(decl)
         }
@@ -790,6 +830,9 @@ class KotlinToplevelBuilder(
         key == "enums" -> "enums" to "${headerBaseName}Enums"
         key == "options" -> "options" to "${headerBaseName}Options"
         key == "functions" -> "functions" to "${headerBaseName}Functions"
+        key == "functionsAppend" -> "functions" to "${headerBaseName}FunctionsAppend"
+        key.startsWith("functionsAppend_") -> "functions" to
+            "${headerBaseName}FunctionsAppend_${key.removePrefix("functionsAppend_")}"
         key.startsWith("functions") -> "functions" to "${headerBaseName}Functions_${key.removePrefix("functions")}"
         key.startsWith("class.") -> "classes" to key.removePrefix("class.")
         key.startsWith("protocol.") -> "protocols" to key.removePrefix("protocol.")

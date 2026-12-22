@@ -35,7 +35,7 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x86_64
             run-examples: true
-          - os: macos-14
+          - os: macos-15
             platform: macos-aarch64
             run-examples: true
           - os: windows-latest

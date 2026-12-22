@@ -85,6 +85,9 @@ class KotlinGenerator {
         multiplatform: Boolean = false,
         callbackBindings: ValidatedCallbackBindings = ValidatedCallbackBindings.EMPTY,
         objcProtocolReceivers: Set<String> = emptySet(),
+        appendFunctions: Set<String> = emptySet(),
+        appendVars: Set<String> = emptySet(),
+        referenceFiles: List<KotlinSourceFile>? = null,
     ): List<KotlinSourceFile> = generateWithJvmNativeBundle(
         scoped,
         headerName,
@@ -101,6 +104,9 @@ class KotlinGenerator {
         objcProtocolReceivers,
         libraries,
         KotlinJvmNativeBundleIndex(emptyList()),
+        appendFunctions,
+        appendVars,
+        referenceFiles,
     )
 
     internal fun generateWithJvmNativeBundle(
@@ -119,7 +125,22 @@ class KotlinGenerator {
         objcProtocolReceivers: Set<String> = emptySet(),
         jvmNativeLibraries: List<Options.Library>,
         jvmNativeBundleIndex: KotlinJvmNativeBundleIndex,
+        appendFunctions: Set<String> = emptySet(),
+        appendVars: Set<String> = emptySet(),
+        referenceFiles: List<KotlinSourceFile>? = null,
     ): List<KotlinSourceFile> {
+        val appendRequested = appendFunctions.isNotEmpty() || appendVars.isNotEmpty()
+        require(!appendRequested || splitOutput) { "--append-function/--append-var require splitOutput" }
+        require(!appendRequested || !multiplatform) {
+            "--append-function/--append-var are not supported for multiplatform generation"
+        }
+        require(!appendRequested || !useInitMethod) {
+            "--append-function/--append-var are not supported with useInitMethod"
+        }
+        require(appendRequested || referenceFiles == null) { "referenceFiles require append options" }
+        require(!appendRequested || referenceFiles != null) { "append options require referenceFiles" }
+        if (appendRequested) validateAppendDeclarations(scoped, appendFunctions, appendVars)
+
         val className = sanitizeClassName(headerName)
         if (multiplatform) {
             val namePlan = KotlinKmpNamePlan.create(scoped, callbackBindings)
@@ -162,6 +183,8 @@ class KotlinGenerator {
         val toplevel = KotlinToplevelBuilder(
             targetPackage, className, headerName, libraries, useSystemLoadLibrary, splitOutput, variadicArgs,
             win32Mode, dllMap, useInitMethod, objcProtocolReceivers,
+            appendFunctions,
+            appendVars,
         )
         scoped.accept(toplevel)
         val files = toplevel.getFiles().toMutableList().apply {
@@ -171,11 +194,17 @@ class KotlinGenerator {
                 add(ObjCSubclassingTemplate.generate(targetPackage))
             }
         }
-        return if (toplevel.needsPlatformAvailability) {
+        val actualFiles = if (toplevel.needsPlatformAvailability) {
             files.map { it.withPlatformAvailabilityOptIn(targetPackage) }
         } else {
             files
         }
+        if (appendRequested) {
+            checkAppendSplitStability(
+                referenceFiles!!, actualFiles, className, className.removeSuffix("_h"), targetPackage,
+            )
+        }
+        return actualFiles
     }
 
     private fun generateKmp(
