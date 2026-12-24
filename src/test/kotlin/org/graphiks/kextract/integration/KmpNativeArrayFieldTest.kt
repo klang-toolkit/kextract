@@ -47,8 +47,11 @@ class KmpNativeArrayFieldTest : FreeSpec({
     }
 
     val header = """
-        #include <stddef.h>
-        #include <stdint.h>
+        // Self-sufficient fixture: no system includes. Their resolution varies per
+        // platform parse environment (Linux CI recovered size_t to int, Windows CI
+        // failed the generation), while what is under test is the derivation logic.
+        typedef unsigned long long WGPUFlags;
+        typedef WGPUFlags WGPUBufferUsage;
         typedef struct Chromaticity {
             float red[2];
         } Chromaticity;
@@ -56,9 +59,9 @@ class KmpNativeArrayFieldTest : FreeSpec({
             float transform[12];
         } Pose;
         void probePose(Pose * pose);
-        void probeCount(size_t * count);
-        void probeOffsets(uint32_t const * dynamicOffsets);
-        typedef uint64_t SubmissionToken;
+        void probeCount(WGPUFlags * count);
+        void probeOffsets(unsigned int const * dynamicOffsets);
+        typedef WGPUFlags SubmissionToken;
         void probeToken(SubmissionToken const * token);
     """.trimIndent()
 
