@@ -258,9 +258,9 @@ internal class KotlinKmpJvmBuilder(
             // valeur sans identité, et garde l'émission indépendante du chemin.
             return listOf("$engine.StructField(\"__pad\", $engine.FieldKind.PADDING, ${member.sizeBytes}L)")
         }
-        return structFieldKinds(member.field.type()).map { (kind, structTypeName) ->
+        return structFieldKinds(member.field.type(), member.sizeBytes).map { (kind, structTypeName, elementOffset) ->
             val cName = structTypeName ?: member.cName
-            "$engine.StructField(\"$cName\", $engine.FieldKind.$kind, ${member.offsetBytes}L)"
+            "$engine.StructField(\"$cName\", $engine.FieldKind.$kind, ${member.offsetBytes + elementOffset}L)"
         }
     }
 
@@ -270,33 +270,43 @@ internal class KotlinKmpJvmBuilder(
         else -> false
     }
 
-    /** (FieldKind, nom du type struct pour STRUCT) par type C, tableaux aplatis. */
-    private fun structFieldKinds(type: Type): List<Pair<String, String?>> = when {
+    /**
+     * (FieldKind, nom du type struct pour STRUCT, décalage en octets depuis le début du
+     * champ) par type C, tableaux aplaties. [sizeBytes] est la taille Clang du champ
+     * entier : les éléments d'un tableau avancent d'un pas régulier (taille / nombre),
+     * y compris pour les tableaux de structs et les tableaux imbriqués.
+     */
+    private fun structFieldKinds(type: Type, sizeBytes: Long, baseOffset: Long = 0L): List<Triple<String, String?, Long>> = when {
         type is Type.Array -> {
-            val count = type.elementCount() ?: 1L
-            buildList { repeat(count.toInt()) { addAll(structFieldKinds(type.elementType())) } }
+            val count = (type.elementCount() ?: 1L).coerceAtLeast(1L)
+            val stride = sizeBytes / count
+            buildList {
+                repeat(count.toInt()) { i ->
+                    addAll(structFieldKinds(type.elementType(), stride, baseOffset + i * stride))
+                }
+            }
         }
         type is Type.Declared && type.isEnum() -> {
             val underlying = requireNotNull(ClangEnumType.get(type.tree())) {
                 "Enum ${type.tree().name()} has no Clang underlying type"
             }
-            structFieldKinds(underlying)
+            structFieldKinds(underlying, sizeBytes, baseOffset)
         }
         type is Type.Declared && type.isStructOrUnion() ->
-            listOf("STRUCT" to namePlan.declaration(type.tree()))
+            listOf(Triple("STRUCT", namePlan.declaration(type.tree()), baseOffset))
         type is Type.Delegated && type.kind() == Type.Delegated.Kind.POINTER ->
-            listOf("POINTER" to null)
+            listOf(Triple("POINTER", null, baseOffset))
         type is Type.Delegated && type.kind() == Type.Delegated.Kind.UNSIGNED ->
-            structFieldKinds(type.type()).map { (kind, structTypeName) ->
-                scalarFieldKind(kind, unsigned = true) to structTypeName
+            structFieldKinds(type.type(), sizeBytes, baseOffset).map { (kind, structTypeName, offset) ->
+                Triple(scalarFieldKind(kind, unsigned = true), structTypeName, offset)
             }
         type is Type.Delegated && type.kind() == Type.Delegated.Kind.SIGNED ->
-            structFieldKinds(type.type())
-        type is Type.Delegated -> structFieldKinds(type.type())
-        type is Type.Function -> listOf("POINTER" to null)
-        type is Type.Primitive -> listOf(scalarFieldKind(primitiveKind(type.kind()), unsigned = false) to null)
+            structFieldKinds(type.type(), sizeBytes, baseOffset)
+        type is Type.Delegated -> structFieldKinds(type.type(), sizeBytes, baseOffset)
+        type is Type.Function -> listOf(Triple("POINTER", null, baseOffset))
+        type is Type.Primitive -> listOf(Triple(scalarFieldKind(primitiveKind(type.kind()), unsigned = false), null, baseOffset))
         // Types erronés (inconnus de Clang) : traités comme adresses par l'émission mémoire.
-        else -> listOf("POINTER" to null)
+        else -> listOf(Triple("POINTER", null, baseOffset))
     }
 
     private fun primitiveKind(kind: Type.Primitive.Kind): String = when (kind) {

@@ -211,6 +211,7 @@ internal class KotlinKmpCommonBuilder(
             .filterIsInstance<Declaration.Typedef>()
             .filterNot(Skip::isPresent)
         val constants = decl.members().filterIsInstance<Declaration.Constant>().filterNot(Skip::isPresent)
+        val emittedConstantNames = mutableSetOf<String>()
         val flagTypedefs = typedefs
             .filter { typedef ->
                 typedef.name() != "WGPUFlags" &&
@@ -225,13 +226,22 @@ internal class KotlinKmpCommonBuilder(
             emitKDoc(typedef)
             emitPlatformAvailability(typedef)
             builder.appendLine("typealias $flagName = ULong")
-            constants
-                .filter { it.name().startsWith("${cFlagName}_") }
-                .forEach { constant ->
-                    emitKDoc(constant)
-                    emitPlatformAvailability(constant)
-                    builder.appendLine("const val ${namePlan.declaration(constant)} : $flagName = ${constant.value().toLongValue().toKotlinULongLiteral()}")
-                }
+            val ownConstants = constants.filter { it.name().startsWith("${cFlagName}_") }
+            // Constants DECLARED with this flag typedef but namespaced beyond it
+            // (wgpu.h: WGPUNativeBufferUsage_BlasInput is typed WGPUBufferUsage): they
+            // ride the same ULong typealias instead of being dropped silently.
+            val externalConstants = constants.filter {
+                val declaredType = it.type() as? Type.Delegated
+                declaredType?.kind() == Type.Delegated.Kind.TYPEDEF &&
+                    declaredType.name() == cFlagName
+            }
+            (ownConstants + externalConstants).forEach { constant ->
+                if (constant.name() in emittedConstantNames) return@forEach
+                emittedConstantNames.add(constant.name())
+                emitKDoc(constant)
+                emitPlatformAvailability(constant)
+                builder.appendLine("const val ${namePlan.declaration(constant)} : $flagName = ${constant.value().toLongValue().toKotlinULongLiteral()}")
+            }
             builder.appendLine()
         }
     }

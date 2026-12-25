@@ -267,24 +267,44 @@ internal class KotlinKmpNativeBuilder(
                         builder.appendLine("override var $propertyName: $fieldType")
                     }
                     builder.indent()
-                    when (fieldType) {
-                        cString -> {
+                    val fixedArray = (field.type() as? Type.Array)?.takeIf { it.kind() == Type.Array.Kind.ARRAY }
+                    val arrayCount = fixedArray?.elementCount()?.takeIf { it >= 0 }
+                    val arrayElemVar = fixedArray?.let { primitiveVarType(it.elementType()) }
+                    when {
+                        fixedArray != null && arrayCount != null && arrayElemVar != null -> {
+                            // A fixed-size array member is exposed read-only by the cinterop:
+                            // the accessor reads the embedded storage address and writes bytes.
+                            builder.appendLine("get() = $nativeAddress.fromPointer(struct.$fieldName)")
+                            builder.appendLine("set(value) {")
+                            builder.indent()
+                            builder.appendLine("val dest_$propertyName = struct.$fieldName.$reinterpret<$byteVar>()")
+                            builder.appendLine("val src_$propertyName = requireNotNull(value.pointer).$reinterpret<$byteVar>()")
+                            builder.appendLine("val size_$propertyName = ${arrayCount}L * $sizeOf<$arrayElemVar>().toLong()")
+                            builder.appendLine("for (i in 0L until size_$propertyName) {")
+                            builder.indent()
+                            builder.appendLine(byteCopyAssignment("dest_$propertyName", "src_$propertyName", "i.toInt()"))
+                            builder.unindent()
+                            builder.appendLine("}")
+                            builder.unindent()
+                            builder.appendLine("}")
+                        }
+                        fieldType == cString -> {
                             builder.appendLine("get() = struct.$fieldName?.let { $cString($nativeAddress.fromPointer(it)) }")
                             builder.appendLine("set(value) { struct.$fieldName = value?.handler?.pointer?.takeIf { value.handler.rawValue != 0L }?.$reinterpret() }")
                         }
-                        nativeAddress -> {
+                        fieldType == nativeAddress -> {
                             builder.appendLine("get() = struct.$fieldName?.let { $nativeAddress.fromPointer(it) } ?: $nativeAddress(0L)")
                             builder.appendLine("set(value) { struct.$fieldName = value.pointer.takeIf { value.rawValue != 0L }?.$reinterpret() }")
                         }
-                        "$nativeAddress?" -> {
+                        fieldType == "$nativeAddress?" -> {
                             builder.appendLine("get() = struct.$fieldName?.let { $nativeAddress.fromPointer(it) }")
                             builder.appendLine("set(value) { struct.$fieldName = value?.pointer?.takeIf { value.rawValue != 0L }?.$reinterpret() }")
                         }
-                        "Boolean" -> {
+                        fieldType == "Boolean" -> {
                             builder.appendLine("get() = struct.$fieldName")
                             builder.appendLine("set(value) { struct.$fieldName = value }")
                         }
-                        "Byte", "Short", "Int", "Long", "Float", "Double", "UByte", "UShort", "UInt", "ULong" -> {
+                        fieldType in setOf("Byte", "Short", "Int", "Long", "Float", "Double", "UByte", "UShort", "UInt", "ULong") -> {
                             builder.appendLine("get() = struct.$fieldName")
                             builder.appendLine("set(value) { struct.$fieldName = value }")
                         }
@@ -373,7 +393,24 @@ internal class KotlinKmpNativeBuilder(
                                 "this.$fieldName = " +
                                     scalar.optionsRawToKotlinScalar("this@toCValue.$propertyName.rawValue"),
                             )
-                        } else if (typeMapper.isInlineStructOrUnion(field.type())) {
+                        } else {
+                            val fixedArray = (field.type() as? Type.Array)?.takeIf { it.kind() == Type.Array.Kind.ARRAY }
+                            val arrayCount = fixedArray?.elementCount()?.takeIf { it >= 0 }
+                            val arrayElemVar = fixedArray?.let { primitiveVarType(it.elementType()) }
+                            if (fixedArray != null && arrayCount != null && arrayElemVar != null) {
+                                // Same read-only exposure as ByReference: write the bytes through
+                                // the cValue block's own storage view instead of assigning the member.
+                                builder.appendLine("val dest_$propertyName = this.$fieldName.$reinterpret<$byteVar>()")
+                                builder.appendLine("val src_$propertyName = requireNotNull(this@toCValue.$propertyName.pointer).$reinterpret<$byteVar>()")
+                                builder.appendLine("val size_$propertyName = ${arrayCount}L * $sizeOf<$arrayElemVar>().toLong()")
+                                builder.appendLine("for (i in 0L until size_$propertyName) {")
+                                builder.indent()
+                                builder.appendLine(
+                                    byteCopyAssignment("dest_$propertyName", "src_$propertyName", "i.toInt()"),
+                                )
+                                builder.unindent()
+                                builder.appendLine("}")
+                            } else if (typeMapper.isInlineStructOrUnion(field.type())) {
                             val nativeFieldClassifier = namePlan.nativeCinteropClassifier(
                                 requireNotNull(typeMapper.declaredRecord(field.type())),
                             )
@@ -408,6 +445,7 @@ internal class KotlinKmpNativeBuilder(
                                         builder.appendLine("this.$fieldName = this@toCValue.$propertyName")
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -526,11 +564,7 @@ internal class KotlinKmpNativeBuilder(
             typeMapper.callbackFunction(type) != null ->
                 "$name?.pointer?.takeIf { $name.rawValue != 0L }?.$reinterpret()"
             kmpType == "$nativeAddress?" -> {
-                val cast = when (name) {
-                    "dynamicOffsets" -> namePlan.runtime(KotlinKmpRuntimeSymbol.UINT_VAR)
-                    "submissionIndex" -> namePlan.runtime(KotlinKmpRuntimeSymbol.ULONG_VAR)
-                    else -> nativePointerVarType(type)
-                }
+                val cast = nativePointerVarType(type)
                 if (cast == null) {
                     if (typeMapper.pointerDepth(type) > 1) {
                         "$name?.pointer?.takeIf { $name.rawValue != 0L }?.$reinterpret()"
@@ -557,33 +591,33 @@ internal class KotlinKmpNativeBuilder(
         !returnsPointer(type) &&
             typeMapper.mapFunctionType(type).let { it in generatedStructNames || it == "WGPUNativeDisplayHandle" }
 
-    private fun nativePointerVarType(type: Type): String? {
-        val pointee = when {
-            type is Type.Delegated && type.kind() == Type.Delegated.Kind.POINTER -> type.type()
-            type is Type.Delegated && type.kind() == Type.Delegated.Kind.TYPEDEF -> return nativePointerVarType(type.type())
-            else -> return null
+    private fun nativePointerVarType(type: Type): String? = when {
+        type is Type.Delegated && type.kind() == Type.Delegated.Kind.POINTER -> primitiveVarType(type.type())
+        type is Type.Delegated && type.kind() == Type.Delegated.Kind.TYPEDEF -> nativePointerVarType(type.type())
+        else -> null
+    }
+
+    /**
+     * The cinterop var type of a scalar as the C backend exposes it, unwrapping the
+     * typedef and qualifier wrappers the parser keeps (`size_t *` parses as
+     * POINTER(TYPEDEF(UNSIGNED(Long))), so the pointee alone is not a Primitive).
+     */
+    private fun primitiveVarType(type: Type): String? {
+        var current: Type = type
+        var unsigned = false
+        while (current is Type.Delegated && current.kind() != Type.Delegated.Kind.POINTER) {
+            if (current.kind() == Type.Delegated.Kind.UNSIGNED) unsigned = true
+            current = current.type()
         }
-        return when {
-            pointee is Type.Delegated && pointee.kind() == Type.Delegated.Kind.UNSIGNED -> {
-                when ((pointee.type() as? Type.Primitive)?.kind()) {
-                    Type.Primitive.Kind.Char -> namePlan.runtime(KotlinKmpRuntimeSymbol.UBYTE_VAR)
-                    Type.Primitive.Kind.Short -> namePlan.runtime(KotlinKmpRuntimeSymbol.USHORT_VAR)
-                    Type.Primitive.Kind.Int -> namePlan.runtime(KotlinKmpRuntimeSymbol.UINT_VAR)
-                    Type.Primitive.Kind.Long, Type.Primitive.Kind.LongLong -> namePlan.runtime(KotlinKmpRuntimeSymbol.ULONG_VAR)
-                    else -> null
-                }
-            }
-            pointee is Type.Primitive -> {
-                when (pointee.kind()) {
-                    Type.Primitive.Kind.Char -> namePlan.runtime(KotlinKmpRuntimeSymbol.BYTE_VAR)
-                    Type.Primitive.Kind.Short -> namePlan.runtime(KotlinKmpRuntimeSymbol.SHORT_VAR)
-                    Type.Primitive.Kind.Int -> namePlan.runtime(KotlinKmpRuntimeSymbol.INT_VAR)
-                    Type.Primitive.Kind.Long, Type.Primitive.Kind.LongLong -> namePlan.runtime(KotlinKmpRuntimeSymbol.LONG_VAR)
-                    Type.Primitive.Kind.Float -> namePlan.runtime(KotlinKmpRuntimeSymbol.FLOAT_VAR)
-                    Type.Primitive.Kind.Double -> namePlan.runtime(KotlinKmpRuntimeSymbol.DOUBLE_VAR)
-                    else -> null
-                }
-            }
+        if (current !is Type.Primitive) return null
+        return when (current.kind()) {
+            Type.Primitive.Kind.Char -> if (unsigned) namePlan.runtime(KotlinKmpRuntimeSymbol.UBYTE_VAR) else namePlan.runtime(KotlinKmpRuntimeSymbol.BYTE_VAR)
+            Type.Primitive.Kind.Short -> if (unsigned) namePlan.runtime(KotlinKmpRuntimeSymbol.USHORT_VAR) else namePlan.runtime(KotlinKmpRuntimeSymbol.SHORT_VAR)
+            Type.Primitive.Kind.Int -> if (unsigned) namePlan.runtime(KotlinKmpRuntimeSymbol.UINT_VAR) else namePlan.runtime(KotlinKmpRuntimeSymbol.INT_VAR)
+            Type.Primitive.Kind.Long, Type.Primitive.Kind.LongLong ->
+                if (unsigned) namePlan.runtime(KotlinKmpRuntimeSymbol.ULONG_VAR) else namePlan.runtime(KotlinKmpRuntimeSymbol.LONG_VAR)
+            Type.Primitive.Kind.Float -> namePlan.runtime(KotlinKmpRuntimeSymbol.FLOAT_VAR)
+            Type.Primitive.Kind.Double -> namePlan.runtime(KotlinKmpRuntimeSymbol.DOUBLE_VAR)
             else -> null
         }
     }
