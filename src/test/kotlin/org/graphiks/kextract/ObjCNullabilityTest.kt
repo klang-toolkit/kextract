@@ -9,6 +9,7 @@ import io.kotest.matchers.string.shouldContain
 import org.graphiks.kextract.kotlin.KotlinGenerator
 import org.graphiks.kextract.pipeline.KextractTool
 import org.graphiks.kextract.pipeline.NameMangler
+import java.io.File
 import java.nio.file.Files
 
 @EnabledIf(MacCondition::class)
@@ -46,11 +47,33 @@ class ObjCNullabilityTest : FreeSpec({
         return output
     }
 
+    fun clangBuiltinIncludeDir(): String {
+        val llvmLibraryDir = System.getProperty("java.library.path").orEmpty()
+            .split(File.pathSeparator)
+            .map(::File)
+            .firstOrNull { dir ->
+                dir.parentFile?.let { home -> File(home, "bin/clang").isFile } == true
+            }
+            ?: error("LLVM library directory with a sibling bin/clang not found")
+        val llvmHome = llvmLibraryDir.parentFile
+            ?: error("LLVM home not found from ${llvmLibraryDir.absolutePath}")
+        val clang = File(llvmHome, "bin/clang")
+        val process = ProcessBuilder(clang.absolutePath, "-print-resource-dir")
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+        check(process.waitFor() == 0) { "clang -print-resource-dir failed: $output" }
+        val include = File(output, "include")
+        check(File(include, "stdarg.h").isFile) { "stdarg.h not found in $include" }
+        return include.absolutePath
+    }
+
     fun metalProtocol(header: String, name: String): Declaration.ObjCProtocol {
         val sdk = macosSdkPath()
         return KextractTool.parse(
             listOf("$sdk/System/Library/Frameworks/Metal.framework/Headers/$header"),
             "-x", "objective-c",
+            "-I", clangBuiltinIncludeDir(),
             "-F$sdk/System/Library/Frameworks",
             "-isysroot", sdk,
         ).members().filterIsInstance<Declaration.ObjCProtocol>()
