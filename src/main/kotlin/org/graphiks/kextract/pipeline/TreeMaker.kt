@@ -615,7 +615,7 @@ internal class TreeMaker {
         // Return type — use clang_getCursorResultType (c.type() returns Invalid for ObjC methods)
         val resultClangType = c.resultType()
         val returnType = toType(resultClangType)
-        val returnTypeSpelling = resultClangType.spelling()
+        val returnTypeSpelling = resultClangType.withoutAttributedTypes().spelling()
         return addAttributes(Declaration.objcMethod(
             CursorPosition.of(c), selector, selector, isClassMethod,
             returnType, returnTypeSpelling, params, c.isObjCOptional(),
@@ -630,7 +630,7 @@ internal class TreeMaker {
         val isClassProperty = (attrs and 4096) != 0 // CXObjCPropertyAttr_class = 4096
         val propClangType = c.type()
         val type = toType(propClangType)
-        val typeSpelling = propClangType.spelling()
+        val typeSpelling = propClangType.withoutAttributedTypes().spelling()
         val propName = c.spelling()
         val getter = c.getObjCPropertyGetterName().ifEmpty { propName }
         val setter = if (isReadOnly) "" else

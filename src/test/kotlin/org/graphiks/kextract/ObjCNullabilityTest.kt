@@ -5,7 +5,10 @@ import io.kotest.core.annotation.MacCondition
 import io.kotest.core.spec.style.FreeSpec
 import io.kotest.matchers.maps.shouldContainKey
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import org.graphiks.kextract.kotlin.KotlinGenerator
 import org.graphiks.kextract.pipeline.KextractTool
+import org.graphiks.kextract.pipeline.NameMangler
 import java.nio.file.Files
 
 @EnabledIf(MacCondition::class)
@@ -15,6 +18,20 @@ class ObjCNullabilityTest : FreeSpec({
         return try {
             tmp.toFile().writeText(source)
             KextractTool.parse(listOf(tmp.toString()), "-x", "objective-c").members()
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
+
+    fun generate(source: String): String {
+        val tmp = Files.createTempFile("kextract_nullability_", ".h")
+        return try {
+            tmp.toFile().writeText(source)
+            val headerName = tmp.fileName.toString()
+            val parsed = KextractTool.parse(listOf(tmp.toString()), "-x", "objective-c")
+            val mangled = NameMangler(headerName).scan(parsed)
+            KotlinGenerator().generate(mangled, headerName, "test")
+                .joinToString("\n") { it.contents }
         } finally {
             Files.deleteIfExists(tmp)
         }
@@ -112,6 +129,46 @@ class ObjCNullabilityTest : FreeSpec({
                 .returnNullability() shouldBe Declaration.ObjCNullability.NON_NULL
             protocol.properties().single { it.name() == "auditedProperty" }
                 .typeNullability() shouldBe Declaration.ObjCNullability.NON_NULL
+        }
+    }
+
+    "Parser: attributed type mapping" - {
+        val source = """
+            @interface NSObject
+            @end
+            @interface NSString : NSObject
+            @end
+            @interface KxAttributedMapping
+            - (_Nullable id)nullableId;
+            - (NSString * _Nullable)greeting;
+            - (void)setTitle:(NSString * _Nonnull)title;
+            @property (readonly) NSString * _Nullable label;
+            @end
+        """.trimIndent()
+
+        "annotated declarations keep mappings and spellings" {
+            val declaration = parse(source)
+                .filterIsInstance<Declaration.ObjCClass>()
+                .single { it.name() == "KxAttributedMapping" }
+            val methods = declaration.methods().associateBy { it.selector() }
+            val properties = declaration.properties().associateBy { it.name() }
+
+            methods.getValue("nullableId").returnType().isErroneous() shouldBe false
+            methods.getValue("nullableId").returnTypeSpelling() shouldBe "id"
+            methods.getValue("greeting").returnType().isErroneous() shouldBe false
+            methods.getValue("greeting").returnTypeSpelling() shouldBe "NSString *"
+            methods.getValue("setTitle:").parameters().single().type().isErroneous() shouldBe false
+            properties.getValue("label").type().isErroneous() shouldBe false
+            properties.getValue("label").typeSpelling() shouldBe "NSString *"
+        }
+
+        "annotated NSString declarations keep convenience overloads" {
+            val src = generate(source)
+            src shouldContain "fun greeting(): MemorySegment"
+            src shouldContain "fun greetingAsString(): String = ObjCRuntime.toJavaString(greeting())"
+            src shouldContain "fun setTitle(title: String)"
+            src shouldContain "ObjCRuntime.newNSString(Arena.global(), title)"
+            src shouldContain "fun labelAsString(): String = ObjCRuntime.toJavaString(label())"
         }
     }
 })

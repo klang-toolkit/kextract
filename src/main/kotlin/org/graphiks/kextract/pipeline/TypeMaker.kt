@@ -19,6 +19,7 @@ internal object TypeMaker {
     fun makeType(t: org.graphiks.kextract.clang.Type, treeMaker: TreeMaker): Type {
         return when (t.kind()) {
             TypeKind.Auto -> makeType(t.canonicalType(), treeMaker)
+            TypeKind.Attributed -> makeType(t.withoutAttributedTypes(), treeMaker)
             TypeKind.Void -> Type.void_()
             TypeKind.Char_S,
             TypeKind.Char_U -> Type.primitive(Primitive.Kind.Char)
