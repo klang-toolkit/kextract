@@ -61,6 +61,7 @@ kextract [OPTIONS] headers...
 | `--include-typedef <name>` | | Include a specific typedef |
 | `--include-objc-class <name>` | | Include a specific ObjC class |
 | `--include-objc-protocol <name>` | | Include a specific ObjC protocol |
+| `--objc-protocol-receiver <name>` | | Generate a pointer-backed adapter (`XxxPointerReceiver` + `MemorySegment.asXxx()`) for the named protocol; protocols with inherited parents emit the full inherited surface |
 | `--include-objc-category `*`ClassName_CategoryName`* | | Include a specific ObjC category |
 | `--split-output` | | Generate one file per ObjC class + separate files for enums/options/types; required by `--append-function`/`--append-var` |
 | `--append-function <name>` | | Route an included function to the append-only split pool (repeatable; requires `--split-output`) |
@@ -160,6 +161,10 @@ Pass `--objc` to enable ObjC parsing. kextract maps the full ObjC surface to idi
 | `NSString *` param / return | raw `MemorySegment` overload + `String` convenience overload |
 
 All ObjC object references are `MemorySegment`; the ObjC runtime (`objc_msgSend`, `sel_registerName`, `objc_getClass`) is called via Panama FFI through a generated `ObjCRuntime.kt` helper. No Kotlin/Native required.
+
+### Protocol receivers
+
+`--objc-protocol-receiver <name>` emits, next to the protocol interface, a `private class XxxPointerReceiver(private val ptr: MemorySegment) : Xxx` adapter plus a `fun MemorySegment.asXxx(): Xxx` extension, so a borrowed Objective-C object can call the protocol surface without manual `msgSend`. Protocols that inherit other protocols are accepted: the adapter emits the full inherited surface (parents-first, a child's re-declaration wins), with names aligned to the declaring interfaces. Parent protocols need no receiver of their own — the child adapter is self-sufficient.
 
 ### Example
 
