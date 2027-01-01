@@ -1,6 +1,9 @@
 package org.graphiks.kextract.pipeline
 
 import com.github.ajalt.clikt.core.main
+import org.graphiks.kextract.Declaration
+import org.graphiks.kextract.Position
+import org.graphiks.kextract.kotlin.KotlinGenerator
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.io.TempDir
@@ -309,5 +312,97 @@ class CommandLineTest {
         listOf("inserted", "insertedSecond", "insertedGlobal", "insertedGlobalSecond").forEach { name ->
             assertFalse(mainContents.contains(name), "main file must not contain append name $name")
         }
+    }
+
+    @Test
+    fun `objc typed return protocol option is repeatable and accepted`() {
+        val header = tempDir.resolve("cli-typed-returns.h").also {
+            Files.writeString(it, "void cli_typed_return_probe(void);")
+        }
+        val flagOnOutput = tempDir.resolve("generated-typed-returns-on")
+        val flagOffOutput = tempDir.resolve("generated-typed-returns-off")
+
+        // Both occurrences are accepted; unknown protocol names are no-ops at this stage.
+        KextractCommand(
+            Logger(PrintWriter(ByteArrayOutputStream(), true), PrintWriter(ByteArrayOutputStream(), true)),
+        ).main(
+            listOf(
+                "--objc-typed-return-protocol", "KxA",
+                "--objc-typed-return-protocol", "KxB",
+                "--output", flagOnOutput.toString(),
+                header.toString(),
+            ),
+        )
+        KextractCommand(
+            Logger(PrintWriter(ByteArrayOutputStream(), true), PrintWriter(ByteArrayOutputStream(), true)),
+        ).main(
+            listOf(
+                "--output", flagOffOutput.toString(),
+                header.toString(),
+            ),
+        )
+
+        fun snapshot(root: Path): Map<String, String> {
+            val result = mutableMapOf<String, String>()
+            Files.walk(root).use { paths ->
+                paths.filter { Files.isRegularFile(it) }.forEach { path ->
+                    result[root.relativize(path).toString()] = Files.readString(path)
+                }
+            }
+            return result
+        }
+
+        val flagOn = snapshot(flagOnOutput)
+        val flagOff = snapshot(flagOffOutput)
+        assertTrue(flagOn.isNotEmpty(), "expected generated output for the probe header")
+        assertTrue(
+            flagOn.values.any { it.contains("cli_typed_return_probe") },
+            "expected the probe function in the generated output",
+        )
+        assertEquals(
+            flagOff,
+            flagOn,
+            "unknown typed-return protocol names must be accepted no-ops (output identical to flag-off)",
+        )
+    }
+
+    @Test
+    fun `objc typed return protocol is rejected with multiplatform`() {
+        val header = tempDir.resolve("cli-typed-returns-kmp.h").also {
+            Files.writeString(it, "void cli_typed_return_kmp_probe(void);")
+        }
+        val output = tempDir.resolve("generated-typed-returns-kmp")
+        val logger = Logger(
+            PrintWriter(ByteArrayOutputStream(), true),
+            PrintWriter(ByteArrayOutputStream(), true),
+        )
+
+        val failure = assertFailsWith<IllegalArgumentException> {
+            KextractCommand(logger).main(
+                listOf(
+                    "--multiplatform",
+                    "--objc-typed-return-protocol", "KxA",
+                    "--output", output.toString(),
+                    header.toString(),
+                ),
+            )
+        }
+
+        assertEquals("--objc-typed-return-protocol is not supported with --multiplatform", failure.message)
+    }
+
+    @Test
+    fun `typed return protocols are rejected for multiplatform generation`() {
+        val failure = assertFailsWith<IllegalArgumentException> {
+            KotlinGenerator().generate(
+                Declaration.toplevel(Position.NO_POSITION),
+                "typed_returns_probe.h",
+                "test",
+                multiplatform = true,
+                objcTypedReturnProtocols = setOf("KxA"),
+            )
+        }
+
+        assertEquals("--objc-typed-return-protocol is not supported with --multiplatform", failure.message)
     }
 }

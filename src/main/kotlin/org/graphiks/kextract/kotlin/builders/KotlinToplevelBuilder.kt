@@ -28,6 +28,7 @@ class KotlinToplevelBuilder(
     private val dllMap: DllMap? = null,
     private val useInitMethod: Boolean = false,
     private val objcProtocolReceivers: Set<String> = emptySet(),
+    private val objcTypedReturnProtocols: Set<String> = emptySet(),
     private val appendFunctions: Set<String> = emptySet(),
     private val appendVars: Set<String> = emptySet(),
 ) : Declaration.Visitor<Unit> {

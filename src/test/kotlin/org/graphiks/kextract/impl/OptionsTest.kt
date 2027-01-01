@@ -1,5 +1,6 @@
 package org.graphiks.kextract.pipeline
 
+import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import kotlin.test.assertEquals
@@ -50,6 +51,16 @@ class OptionsTest {
         assertEquals("Symbols", options.sharedClassName)
         assertEquals(setOf("f"), options.appendFunctions)
         assertEquals(setOf("g"), options.appendVars)
+    }
+
+    @Test
+    fun `objcTypedReturnProtocols defaults to empty set`() {
+        Options().objcTypedReturnProtocols shouldBe emptySet()
+    }
+
+    @Test
+    fun `objcTypedReturnProtocols stores provided protocols`() {
+        Options(objcTypedReturnProtocols = setOf("KxA", "KxB")).objcTypedReturnProtocols shouldBe setOf("KxA", "KxB")
     }
 
     @Test

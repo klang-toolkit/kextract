@@ -62,6 +62,7 @@ kextract [OPTIONS] headers...
 | `--include-objc-class <name>` | | Include a specific ObjC class |
 | `--include-objc-protocol <name>` | | Include a specific ObjC protocol |
 | `--objc-protocol-receiver <name>` | | Generate a pointer-backed adapter (`XxxPointerReceiver` + `MemorySegment.asXxx()`) for the named protocol; protocols with inherited parents emit the full inherited surface |
+| `--objc-typed-return-protocol <name>` | | Opt-in (repeatable): emit direct single-protocol `id<P>` returns as the borrowed receiver type. Requires the matching `--objc-protocol-receiver <name>`; parameters/setters stay raw; rejected with `--multiplatform`. See "Typed returns" below |
 | `--include-objc-category `*`ClassName_CategoryName`* | | Include a specific ObjC category |
 | `--split-output` | | Generate one file per ObjC class + separate files for enums/options/types; required by `--append-function`/`--append-var` |
 | `--append-function <name>` | | Route an included function to the append-only split pool (repeatable; requires `--split-output`) |
@@ -165,6 +166,12 @@ All ObjC object references are `MemorySegment`; the ObjC runtime (`objc_msgSend`
 ### Protocol receivers
 
 `--objc-protocol-receiver <name>` emits, next to the protocol interface, a `private class XxxPointerReceiver(private val ptr: MemorySegment) : Xxx` adapter plus a `fun MemorySegment.asXxx(): Xxx` extension, so a borrowed Objective-C object can call the protocol surface without manual `msgSend`. Protocols that inherit other protocols are accepted: the adapter emits the full inherited surface (parents-first, a child's re-declaration wins), with names aligned to the declaring interfaces. Parent protocols need no receiver of their own — the child adapter is self-sufficient.
+
+### Typed returns (opt-in)
+
+`--objc-typed-return-protocol <name>` (repeatable) is the opt-in companion to `--objc-protocol-receiver <name>`. A return is typed only when it is a **direct single-protocol** `id<P>` return **and** `P` is named by **both** flags (and is actually emitted); every other return stays raw `MemorySegment`. Only returns are affected — parameters and property setters always remain raw `MemorySegment`. Unknown or filtered protocol names are accepted no-ops. Combining the flag with `--multiplatform` is rejected with `IllegalArgumentException: --objc-typed-return-protocol is not supported with --multiplatform`.
+
+> **Status:** the option is currently plumbed and validated end-to-end (`Options.objcTypedReturnProtocols` → `KotlinToplevelBuilder`), but typed-return *emission* is not wired yet, so generated output is unchanged. The contract above describes the intended behavior of the follow-up return-typer work, not current output.
 
 ### Example
 
