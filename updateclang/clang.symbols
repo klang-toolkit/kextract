@@ -402,6 +402,7 @@
 --include-constant CXTypeNullability_Invalid
 --include-constant CXTypeNullability_NonNull
 --include-constant CXTypeNullability_Nullable
+--include-constant CXTypeNullability_NullableResult
 --include-constant CXTypeNullability_Unspecified
 --include-constant CXType_Accum
 --include-constant CXType_Attributed
