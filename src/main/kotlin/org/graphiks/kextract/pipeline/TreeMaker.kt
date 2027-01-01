@@ -18,6 +18,10 @@ import org.graphiks.kextract.clang.PrintingPolicy
 import org.graphiks.kextract.clang.PrintingPolicyProperty
 import org.graphiks.kextract.clang.SourceLocation
 import org.graphiks.kextract.clang.TypeKind
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_NonNull
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_Nullable
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_NullableResult
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_Unspecified
 import org.graphiks.kextract.DeclarationImpl.AnonymousStruct
 import org.graphiks.kextract.DeclarationImpl.ClangAlignOf
 import org.graphiks.kextract.DeclarationImpl.ClangUnnamedRecord
@@ -614,7 +618,8 @@ internal class TreeMaker {
         val returnTypeSpelling = resultClangType.spelling()
         return addAttributes(Declaration.objcMethod(
             CursorPosition.of(c), selector, selector, isClassMethod,
-            returnType, returnTypeSpelling, params, c.isObjCOptional()
+            returnType, returnTypeSpelling, params, c.isObjCOptional(),
+            returnNullability = nullabilityOf(resultClangType),
         ), c) as Declaration.ObjCMethod
     }
 
@@ -636,6 +641,7 @@ internal class TreeMaker {
             CursorPosition.of(c), propName, type, typeSpelling,
             c.isObjCOptional(), isReadOnly, getter, setter, isClassProperty,
             isObjectiveCObjectReference(propClangType),
+            typeNullability = nullabilityOf(propClangType),
         ), c) as Declaration.ObjCProperty
     }
 
@@ -653,5 +659,15 @@ internal class TreeMaker {
             TypeKind.ObjCTypeParam -> true
             else -> false
         }
+    }
+
+    private fun nullabilityOf(
+        type: org.graphiks.kextract.clang.Type,
+    ): Declaration.ObjCNullability = when (type.nullability0()) {
+        CXTypeNullability_NonNull() -> Declaration.ObjCNullability.NON_NULL
+        CXTypeNullability_Nullable(), CXTypeNullability_NullableResult() ->
+            Declaration.ObjCNullability.NULLABLE
+        CXTypeNullability_Unspecified() -> Declaration.ObjCNullability.UNSPECIFIED
+        else -> Declaration.ObjCNullability.INVALID
     }
 }

@@ -57,6 +57,7 @@ class Index internal constructor(addr: MemorySegment) :
     private fun defaultOptions(detailedPreprocessorRecord: Boolean): Int {
         var rv = CXTranslationUnit_ForSerialization()
         rv = rv or CXTranslationUnit_SkipFunctionBodies()
+        rv = rv or CXTranslationUnit_IncludeAttributedTypes()
         if (detailedPreprocessorRecord) rv = rv or CXTranslationUnit_DetailedPreprocessingRecord()
         return rv
     }

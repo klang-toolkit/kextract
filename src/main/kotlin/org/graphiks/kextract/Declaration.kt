@@ -104,6 +104,14 @@ interface Declaration {
         fun properties(): List<ObjCProperty>
     }
 
+    /** Nullability of an Objective-C method return type or property type. */
+    enum class ObjCNullability {
+        NON_NULL,
+        NULLABLE,
+        UNSPECIFIED,
+        INVALID,
+    }
+
     /** An Objective-C method (instance or class method). */
     interface ObjCMethod : Declaration {
         fun isClassMethod(): Boolean                 // true = class (+) method, false = instance (-)
@@ -113,6 +121,7 @@ interface Declaration {
         fun returnTypeSpelling(): String
         fun parameters(): List<Variable>
         fun isOptional(): Boolean                    // true for @optional protocol methods
+        fun returnNullability(): ObjCNullability = ObjCNullability.UNSPECIFIED
     }
 
     /** An Objective-C property declaration (@property). */
@@ -127,6 +136,7 @@ interface Declaration {
         fun isClassProperty(): Boolean               // true for @property (class, ...)
         fun getterSelector(): String
         fun setterSelector(): String                 // empty if isReadOnly
+        fun typeNullability(): ObjCNullability = ObjCNullability.UNSPECIFIED
     }
 
     /**
@@ -208,14 +218,16 @@ interface Declaration {
 
         fun objcMethod(
             pos: Position, name: String, selector: String, isClassMethod: Boolean,
-            returnType: Type, returnTypeSpelling: String, params: List<Variable>, isOptional: Boolean
-        ): ObjCMethod = DeclarationImpl.ObjCMethodImpl(isClassMethod, selector, returnType, returnTypeSpelling, params, isOptional, name, pos)
+            returnType: Type, returnTypeSpelling: String, params: List<Variable>, isOptional: Boolean,
+            returnNullability: ObjCNullability = ObjCNullability.UNSPECIFIED,
+        ): ObjCMethod = DeclarationImpl.ObjCMethodImpl(isClassMethod, selector, returnType, returnTypeSpelling, params, isOptional, returnNullability, name, pos)
 
         fun objcProperty(
             pos: Position, name: String, type: Type, typeSpelling: String,
             isOptional: Boolean, isReadOnly: Boolean, getterSelector: String, setterSelector: String,
             isClassProperty: Boolean = false,
             isObjectiveCObjectReference: Boolean = false,
+            typeNullability: ObjCNullability = ObjCNullability.UNSPECIFIED,
         ): ObjCProperty = DeclarationImpl.ObjCPropertyImpl(
             type,
             typeSpelling,
@@ -225,6 +237,7 @@ interface Declaration {
             setterSelector,
             isClassProperty,
             isObjectiveCObjectReference,
+            typeNullability,
             name,
             pos,
         )
@@ -476,6 +489,7 @@ internal abstract class DeclarationImpl(
         private val _returnTypeSpelling: String,
         private val params: List<Declaration.Variable>,
         private val isOptional: Boolean,
+        private val returnNullability: Declaration.ObjCNullability,
         name: String, pos: Position
     ) : DeclarationImpl(name, pos), Declaration.ObjCMethod {
         override fun <R> accept(v: Declaration.Visitor<R>): R = v.visitDeclaration(this)
@@ -485,6 +499,7 @@ internal abstract class DeclarationImpl(
         override fun returnTypeSpelling(): String = _returnTypeSpelling
         override fun parameters(): List<Declaration.Variable> = params
         override fun isOptional(): Boolean = isOptional
+        override fun returnNullability(): Declaration.ObjCNullability = returnNullability
     }
 
     class ObjCPropertyImpl(
@@ -496,6 +511,7 @@ internal abstract class DeclarationImpl(
         private val setterSelector: String,
         private val isClassProperty: Boolean,
         private val isObjectiveCObjectReference: Boolean,
+        private val typeNullability: Declaration.ObjCNullability,
         name: String, pos: Position
     ) : DeclarationImpl(name, pos), Declaration.ObjCProperty {
         override fun <R> accept(v: Declaration.Visitor<R>): R =
@@ -508,6 +524,7 @@ internal abstract class DeclarationImpl(
         override fun isClassProperty(): Boolean = isClassProperty
         override fun getterSelector(): String = getterSelector
         override fun setterSelector(): String = setterSelector
+        override fun typeNullability(): Declaration.ObjCNullability = typeNullability
     }
 
     // ── Attribute record classes ───────────────────────────────────────────

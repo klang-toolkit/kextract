@@ -45,4 +45,73 @@ class ObjCNullabilityTest : FreeSpec({
                 .attributes shouldContainKey "NSReturnsAutoreleased"
         }
     }
+
+    "Parser: Objective-C nullability" - {
+        "explicit nullability declarations" {
+            val protocol = parse(
+                """
+                @protocol KxNullability
+                - (_Nullable id)nullableValue;
+                - (_Nonnull id)nonnullValue;
+                - (_Null_unspecified id)unspecifiedValue;
+                @property (readonly) _Nullable id nullableProperty;
+                @property (readonly) _Nonnull id nonnullProperty;
+                @property (readonly) _Null_unspecified id unspecifiedProperty;
+                @end
+                """.trimIndent(),
+            ).filterIsInstance<Declaration.ObjCProtocol>()
+                .single { it.name() == "KxNullability" }
+            val methods = protocol.methods().associateBy { it.selector() }
+            val properties = protocol.properties().associateBy { it.name() }
+
+            methods.getValue("nullableValue").returnNullability() shouldBe
+                Declaration.ObjCNullability.NULLABLE
+            methods.getValue("nonnullValue").returnNullability() shouldBe
+                Declaration.ObjCNullability.NON_NULL
+            methods.getValue("unspecifiedValue").returnNullability() shouldBe
+                Declaration.ObjCNullability.UNSPECIFIED
+            properties.getValue("nullableProperty").typeNullability() shouldBe
+                Declaration.ObjCNullability.NULLABLE
+            properties.getValue("nonnullProperty").typeNullability() shouldBe
+                Declaration.ObjCNullability.NON_NULL
+            properties.getValue("unspecifiedProperty").typeNullability() shouldBe
+                Declaration.ObjCNullability.UNSPECIFIED
+        }
+
+        "unannotated declarations retain the raw invalid characterization" {
+            val protocol = parse(
+                """
+                @protocol KxUnannotatedNullability
+                - (id)unannotatedValue;
+                @property (readonly) id unannotatedProperty;
+                @end
+                """.trimIndent(),
+            ).filterIsInstance<Declaration.ObjCProtocol>()
+                .single { it.name() == "KxUnannotatedNullability" }
+
+            protocol.methods().single { it.selector() == "unannotatedValue" }
+                .returnNullability() shouldBe Declaration.ObjCNullability.INVALID
+            protocol.properties().single { it.name() == "unannotatedProperty" }
+                .typeNullability() shouldBe Declaration.ObjCNullability.INVALID
+        }
+
+        "assume_nonnull region" {
+            val protocol = parse(
+                """
+                _Pragma("clang assume_nonnull begin")
+                @protocol KxAuditedNullability
+                - (id)auditedValue;
+                @property (readonly) id auditedProperty;
+                @end
+                _Pragma("clang assume_nonnull end")
+                """.trimIndent(),
+            ).filterIsInstance<Declaration.ObjCProtocol>()
+                .single { it.name() == "KxAuditedNullability" }
+
+            protocol.methods().single { it.selector() == "auditedValue" }
+                .returnNullability() shouldBe Declaration.ObjCNullability.NON_NULL
+            protocol.properties().single { it.name() == "auditedProperty" }
+                .typeNullability() shouldBe Declaration.ObjCNullability.NON_NULL
+        }
+    }
 })

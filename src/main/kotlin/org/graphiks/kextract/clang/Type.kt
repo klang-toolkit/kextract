@@ -59,6 +59,8 @@ class Type internal constructor(segment: MemorySegment, owner: ClangDisposable) 
 
     fun kind0(): Int = CXType.kind(segment)
 
+    fun nullability0(): Int = clang_Type_getNullability(segment)
+
     fun size(): Long {
         val res = clang_Type_getSizeOf(segment)
         if (TypeLayoutError.isError(res)) throw TypeLayoutError(res, "segment: $this")
