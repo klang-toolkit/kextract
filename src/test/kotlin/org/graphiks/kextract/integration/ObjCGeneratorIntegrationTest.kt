@@ -115,6 +115,17 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
             "test",
         )
 
+    fun generateManualWithReceivers(
+        declarations: List<Declaration>,
+        receivers: Set<String>,
+    ): List<KotlinSourceFile> =
+        KotlinGenerator().generate(
+            Declaration.toplevel(Position.NO_POSITION, *declarations.toTypedArray()),
+            "manual.h",
+            "test",
+            objcProtocolReceivers = receivers,
+        )
+
     fun enumConstant(name: String, value: Long): Declaration.Constant =
         Declaration.constant(
             Position.NO_POSITION,
@@ -3689,6 +3700,182 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
             src shouldContain "error("
             src shouldContain "Unknown KxStatus value"
         }
+    }
+
+    "Receiver for a protocol with parents implements the inherited surface" {
+        val longType = Type.primitive(Type.Primitive.Kind.Long)
+        val size = Declaration.parameter(Position.NO_POSITION, "size", longType)
+        val parentAllocate = Declaration.objcMethod(
+            Position.NO_POSITION,
+            "allocate",
+            "allocate:",
+            false,
+            longType,
+            "long",
+            listOf(size),
+            false,
+        )
+        val childAllocate = Declaration.objcMethod(
+            Position.NO_POSITION,
+            "allocate",
+            "allocate:",
+            false,
+            longType,
+            "long",
+            listOf(size),
+            false,
+        )
+        val childPixelFormat = Declaration.objcMethod(
+            Position.NO_POSITION,
+            "pixelFormat",
+            "pixelFormat",
+            false,
+            longType,
+            "long",
+            emptyList(),
+            false,
+        )
+        val parent = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainAllocationProtocol",
+            emptyList(),
+            listOf(parentAllocate),
+            listOf(
+                Declaration.objcProperty(
+                    Position.NO_POSITION,
+                    "label",
+                    longType,
+                    "long",
+                    isOptional = false,
+                    isReadOnly = true,
+                    getterSelector = "label",
+                    setterSelector = "",
+                ),
+            ),
+        )
+        val child = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainTextureProtocol",
+            listOf(parent.name()),
+            listOf(childAllocate, childPixelFormat),
+            emptyList(),
+        )
+
+        val files = generateManualWithReceivers(listOf(parent, child), setOf(child.name()))
+        val src = files.joinToString("\n") { it.contents }
+
+        val parentInterface = src
+            .substringAfter("interface KxChainAllocationProtocol")
+            .substringBefore("interface KxChainTextureProtocol")
+        parentInterface shouldContain "fun allocate(size: Long): Long"
+        parentInterface shouldContain "fun label(): Long"
+
+        val receiver = src
+            .substringAfter("private class KxChainTextureProtocolPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxChainTextureProtocol")
+        receiver shouldContain "override fun pixelFormat(): Long"
+        // The child's own re-declaration of `allocate` wins over the parent's.
+        receiver shouldContain "override fun allocate(size: Long): Long"
+        // The inherited parent property must be implemented for the receiver to compile.
+        receiver shouldContain "override fun label(): Long"
+
+        compileOnly(
+            files,
+            """
+                package test
+
+                class ChainConsumer : KxChainTextureProtocol {
+                    override fun allocate(size: Long): Long = size
+                    override fun label(): Long = 0L
+                    override fun pixelFormat(): Long = 0L
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Receiver chain emits the full transitive surface" {
+        val longType = Type.primitive(Type.Primitive.Kind.Long)
+        fun method(name: String, selector: String) = Declaration.objcMethod(
+            Position.NO_POSITION,
+            name,
+            selector,
+            false,
+            longType,
+            "long",
+            emptyList(),
+            false,
+        )
+        val root = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainRootProtocol",
+            emptyList(),
+            listOf(method("rootValue", "rootValue")),
+            emptyList(),
+        )
+        val middle = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainMiddleProtocol",
+            listOf(root.name()),
+            listOf(method("middleValue", "middleValue")),
+            emptyList(),
+        )
+        val leaf = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainLeafProtocol",
+            listOf(middle.name()),
+            listOf(method("leafValue", "leafValue")),
+            emptyList(),
+        )
+
+        val files = generateManualWithReceivers(listOf(root, middle, leaf), setOf(leaf.name()))
+        val src = files.joinToString("\n") { it.contents }
+
+        val receiver = src
+            .substringAfter("private class KxChainLeafProtocolPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxChainLeafProtocol")
+        receiver shouldContain "override fun leafValue(): Long"
+        receiver shouldContain "override fun middleValue(): Long"
+        receiver shouldContain "override fun rootValue(): Long"
+
+        compileOnly(
+            files,
+            """
+                package test
+
+                class ChainLeafConsumer : KxChainLeafProtocol {
+                    override fun rootValue(): Long = 0L
+                    override fun middleValue(): Long = 0L
+                    override fun leafValue(): Long = 0L
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Receiver with an unresolvable protocol parent fails with an explicit error" {
+        val longType = Type.primitive(Type.Primitive.Kind.Long)
+        val childMethod = Declaration.objcMethod(
+            Position.NO_POSITION,
+            "orphanValue",
+            "orphanValue",
+            false,
+            longType,
+            "long",
+            emptyList(),
+            false,
+        )
+        val child = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainOrphanProtocol",
+            listOf("KxMissingChainParent"),
+            listOf(childMethod),
+            emptyList(),
+        )
+
+        val exception = shouldThrow<IllegalStateException> {
+            generateManualWithReceivers(listOf(child), setOf(child.name()))
+        }
+        exception.message shouldContain "KxMissingChainParent"
+        exception.message shouldContain "not in the protocol catalogue"
     }
 
     // ── ObjCRuntime toJavaString null safety ──────────────────────────────────
