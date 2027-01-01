@@ -367,6 +367,16 @@ class ObjCProtocolMetadataTest : FreeSpec({
         @end
     """.trimIndent()
 
+    val unprovenTypedefFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        typedef id<KxProvider> *KxProviderRefPtr;
+        @protocol KxUnprovenTypedef
+        - (KxProviderRefPtr)typedefIndirect;
+        @end
+    """.trimIndent()
+
     fun probesFor(
         fixture: String,
         container: String,
@@ -385,6 +395,46 @@ class ObjCProtocolMetadataTest : FreeSpec({
     fun mainProbes(): ContainerProbe {
         mainCache?.let { return it }
         return probesFor(mainFixture, "KxMetadata").also { mainCache = it }
+    }
+
+    // ── Task 2 model-level capture controls (KextractTool.parse) ────────────
+
+    val modelCache = mutableMapOf<String, Declaration.Scoped>()
+
+    fun parseModel(fixture: String): Declaration.Scoped {
+        val tmp = Files.createTempFile("kextract_protocol_metadata_model_", ".h")
+        return try {
+            tmp.toFile().writeText(fixture)
+            KextractTool.parse(listOf(tmp.toString()), "-x", "objective-c")
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
+
+    fun modelParsed(key: String, fixture: String): Declaration.Scoped =
+        modelCache.getOrPut(key) { parseModel(fixture) }
+
+    fun modelProtocol(key: String, fixture: String, name: String): Declaration.ObjCProtocol =
+        modelParsed(key, fixture).members().filterIsInstance<Declaration.ObjCProtocol>()
+            .single { it.name() == name }
+
+    val metalModelCache = mutableMapOf<String, Declaration.ObjCProtocol>()
+
+    /** Model-level real-Metal control, mirroring ObjCNullabilityTest.metalProtocol. */
+    fun metalProtocolModel(header: String, name: String): Declaration.ObjCProtocol {
+        val key = "$header:$name"
+        metalModelCache[key]?.let { return it }
+        val sdk = macosSdkPath()
+        val protocol = KextractTool.parse(
+            listOf("$sdk/System/Library/Frameworks/Metal.framework/Headers/$header"),
+            "-x", "objective-c",
+            "-I", clangBuiltinIncludeDir(),
+            "-F$sdk/System/Library/Frameworks",
+            "-isysroot", sdk,
+        ).members().filterIsInstance<Declaration.ObjCProtocol>()
+            .single { it.name() == name }
+        metalModelCache[key] = protocol
+        return protocol
     }
 
     "T1 direct id<P> forms across raw/attributed/canonical layers" - {
@@ -745,6 +795,148 @@ class ObjCProtocolMetadataTest : FreeSpec({
             property.refBearingLayers().isNotEmpty() shouldBe true
             property.allRefs().map { it.kind }.distinct() shouldBe listOf(CursorKind.ObjCProtocolDecl)
             property.allRefs().map { it.spelling }.distinct() shouldBe listOf("MTLDevice")
+        }
+    }
+
+    "Task 2 model-level protocol-qualified return metadata" - {
+        "direct method and property returns expose exactly one protocol name with isDirectId" {
+            val protocol = modelProtocol("main", mainFixture, "KxMetadata")
+            val methods = protocol.methods().associateBy { it.selector() }
+            val properties = protocol.properties().associateBy { it.name() }
+            val expected =
+                Declaration.ObjCProtocolQualifiedType(listOf("KxProvider"), isDirectId = true)
+            methods.getValue("direct").returnProtocolQualifiedType() shouldBe expected
+            methods.getValue("spaced").returnProtocolQualifiedType() shouldBe expected
+            methods.getValue("nullableDirect").returnProtocolQualifiedType() shouldBe expected
+            properties.getValue("propertyDirect").typeProtocolQualifiedType() shouldBe expected
+            // Existing nullability values remain unchanged.
+            methods.getValue("direct").returnNullability() shouldBe Declaration.ObjCNullability.INVALID
+            methods.getValue("nullableDirect").returnNullability() shouldBe
+                Declaration.ObjCNullability.NULLABLE
+            properties.getValue("propertyDirect").typeNullability() shouldBe
+                Declaration.ObjCNullability.INVALID
+        }
+
+        "multi-protocol returns expose both names in stable order with isDirectId" {
+            val protocol = modelProtocol("main", mainFixture, "KxMetadata")
+            val methods = protocol.methods().associateBy { it.selector() }
+            // Stable written order; count > 1 stays available for ambiguity rejection.
+            methods.getValue("ambiguous").returnProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType(
+                    listOf("KxProvider", "KxOther"), isDirectId = true,
+                )
+        }
+
+        "typedef and typedef-chain returns capture refs through the single canonical fallback" {
+            val protocol = modelProtocol("main", mainFixture, "KxMetadata")
+            val methods = protocol.methods().associateBy { it.selector() }
+            val expected =
+                Declaration.ObjCProtocolQualifiedType(listOf("KxProvider"), isDirectId = true)
+            methods.getValue("typedefed").returnProtocolQualifiedType() shouldBe expected
+            methods.getValue("typedefChain").returnProtocolQualifiedType() shouldBe expected
+        }
+
+        "attributed typedef forms capture refs and keep original-type nullability" {
+            val protocol = modelProtocol("attributed", attributedFixture, "KxAttrMetadata")
+            val methods = protocol.methods().associateBy { it.selector() }
+            val expected =
+                Declaration.ObjCProtocolQualifiedType(listOf("KxAttrProvider"), isDirectId = true)
+            methods.getValue("attrInsideTypedef").returnProtocolQualifiedType() shouldBe expected
+            methods.getValue("attrOutsideTypedef").returnProtocolQualifiedType() shouldBe expected
+            // Nullability is still read on the original sugared type, never the canonical layer.
+            methods.getValue("attrInsideTypedef").returnNullability() shouldBe
+                Declaration.ObjCNullability.NULLABLE
+            methods.getValue("attrOutsideTypedef").returnNullability() shouldBe
+                Declaration.ObjCNullability.NULLABLE
+        }
+
+        "indirect method and property returns expose exactly EMPTY" {
+            val protocol = modelProtocol("main", mainFixture, "KxMetadata")
+            val methods = protocol.methods().associateBy { it.selector() }
+            val properties = protocol.properties().associateBy { it.name() }
+            methods.getValue("indirect").returnProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType.EMPTY
+            properties.getValue("propertyIndirect").typeProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType.EMPTY
+        }
+
+        "unproven typedef-of-pointer form exposes exactly EMPTY" {
+            val protocol =
+                modelProtocol("unprovenTypedef", unprovenTypedefFixture, "KxUnprovenTypedef")
+            val methods = protocol.methods().associateBy { it.selector() }
+            methods.getValue("typedefIndirect").returnProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType.EMPTY
+        }
+
+        "class and lightweight-generic forms expose exactly EMPTY" {
+            val protocol = modelProtocol("generics", genericsFixture, "KxGenerics")
+            val methods = protocol.methods().associateBy { it.selector() }
+            listOf("plainClass", "genericClass", "genericProtocolArg").forEach { selector ->
+                methods.getValue(selector).returnProtocolQualifiedType() shouldBe
+                    Declaration.ObjCProtocolQualifiedType.EMPTY
+            }
+        }
+
+        "protocol/class name collision keeps structured identity at model level" {
+            val protocol = modelProtocol("collision", collisionFixture, "KxCollisionUser")
+            val methods = protocol.methods().associateBy { it.selector() }
+            methods.getValue("protocolForm").returnProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType(listOf("KxCollision"), isDirectId = true)
+            methods.getValue("classForm").returnProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType.EMPTY
+        }
+
+        "parent/child redeclarations expose per-declaration protocol metadata" {
+            val parsed = modelParsed("redecl", redeclFixture)
+            fun protocol(name: String): Declaration.ObjCProtocol =
+                parsed.members().filterIsInstance<Declaration.ObjCProtocol>()
+                    .single { it.name() == name }
+            val parentMethods = protocol("KxRedeclParent").methods().associateBy { it.selector() }
+            val childMethods = protocol("KxRedeclChild").methods().associateBy { it.selector() }
+            val otherChildMethods =
+                protocol("KxRedeclOtherChild").methods().associateBy { it.selector() }
+            val provider =
+                Declaration.ObjCProtocolQualifiedType(listOf("KxProvider"), isDirectId = true)
+            parentMethods.getValue("item").returnProtocolQualifiedType() shouldBe provider
+            childMethods.getValue("item").returnProtocolQualifiedType() shouldBe provider
+            parentMethods.getValue("shared").returnProtocolQualifiedType() shouldBe provider
+            otherChildMethods.getValue("shared").returnProtocolQualifiedType() shouldBe
+                Declaration.ObjCProtocolQualifiedType(
+                    listOf("KxProvider", "KxOther"), isDirectId = true,
+                )
+            // Nullability stays per-declaration and unchanged.
+            parentMethods.getValue("item").returnNullability() shouldBe
+                Declaration.ObjCNullability.NULLABLE
+            childMethods.getValue("item").returnNullability() shouldBe
+                Declaration.ObjCNullability.INVALID
+        }
+
+        "real Metal controls expose protocol-qualified metadata at model level" - {
+            "-[MTLLibrary newFunctionWithName:] -> [MTLFunction] direct, nullability unchanged" {
+                val method = metalProtocolModel("MTLLibrary.h", "MTLLibrary")
+                    .methods().single { it.selector() == "newFunctionWithName:" }
+                method.returnProtocolQualifiedType() shouldBe
+                    Declaration.ObjCProtocolQualifiedType(listOf("MTLFunction"), isDirectId = true)
+                method.returnNullability() shouldBe Declaration.ObjCNullability.NULLABLE
+            }
+
+            "-[MTLDevice newCommandQueue] -> [MTLCommandQueue] direct, nullability unchanged" {
+                val method = metalProtocolModel("MTLDevice.h", "MTLDevice")
+                    .methods().single { it.selector() == "newCommandQueue" }
+                method.returnProtocolQualifiedType() shouldBe
+                    Declaration.ObjCProtocolQualifiedType(
+                        listOf("MTLCommandQueue"), isDirectId = true,
+                    )
+                method.returnNullability() shouldBe Declaration.ObjCNullability.NULLABLE
+            }
+
+            "MTLLibrary.device property -> [MTLDevice] direct, nullability unchanged" {
+                val property = metalProtocolModel("MTLLibrary.h", "MTLLibrary")
+                    .properties().single { it.name() == "device" }
+                property.typeProtocolQualifiedType() shouldBe
+                    Declaration.ObjCProtocolQualifiedType(listOf("MTLDevice"), isDirectId = true)
+                property.typeNullability() shouldBe Declaration.ObjCNullability.NON_NULL
+            }
         }
     }
 })
