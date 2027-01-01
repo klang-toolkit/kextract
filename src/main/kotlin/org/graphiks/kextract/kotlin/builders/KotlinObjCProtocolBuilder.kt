@@ -106,16 +106,16 @@ class KotlinObjCProtocolBuilder(
      * selected explicitly because emitting one for every framework protocol would enlarge the
      * generated API substantially without a callback use case.
      *
-     * Protocol inheritance other than NSObject requires a coordinated receiver surface for the
-     * inherited protocol too.  Reject it here rather than producing a receiver whose inherited
-     * required members silently use an interface default or fail at Kotlin compilation.
+     * Protocols with inherited parents are accepted: the adapter implements the full inherited
+     * surface with names allocated in the same parent-first order as the interface side, so a
+     * child's re-declaration of an inherited member overrides it with the child's declaration.
      */
     private fun emitPointerReceiver(decl: Declaration.ObjCProtocol) {
         val protocolName = decl.name()
         val callableNames = KotlinCallableNameAllocator()
         // Collected parents-first, mirroring the reserveInheritedCallables replay so every
         // inherited override receives the exact name the parent interface declared.
-        val members = transitiveReceiverMembers(decl)
+        val members = transitiveReceiverMembers(decl, callableNames)
         val receiverClassName = "${protocolName}PointerReceiver"
         builder.appendLine("/**")
         builder.appendLine(" * Generated adapter for a borrowed Objective-C receiver conforming to [$protocolName].")
@@ -124,25 +124,20 @@ class KotlinObjCProtocolBuilder(
         builder.appendLine("private class $receiverClassName(private val ptr: MemorySegment) : $protocolName {")
         builder.indent()
 
-        val emitted = mutableSetOf<String>()
+        val emitted = mutableSetOf<Pair<String, List<String>>>()
         for (member in members) {
+            if (!emitted.add(member.kotlinName to member.parameterTypes)) continue
             val method = member.method
             if (method != null) {
-                val signature = toplevel.objcMemberSignatureKey(false, method.selector())
-                if (!emitted.add(signature)) continue
-                emitPointerReceiverMethod(member.protocolName, method, callableNames)
+                emitPointerReceiverMethod(member.protocolName, method, member.kotlinName)
                 continue
             }
             val property = requireNotNull(member.property)
-            val getterSignature = toplevel.objcMemberSignatureKey(false, property.getterSelector())
-            val setterSignature = if (property.isReadOnly()) null else
-                toplevel.objcMemberSignatureKey(false, property.setterSelector())
-            val emitGetter = getterSignature !in emitted
-            val emitSetter = setterSignature != null && setterSignature !in emitted
-            if (!emitGetter && !emitSetter) continue
-            if (emitGetter) emitted.add(getterSignature)
-            if (emitSetter) emitted.add(requireNotNull(setterSignature))
-            emitPointerReceiverProperty(member.protocolName, property, emitGetter, emitSetter, callableNames)
+            if (member.isSetter) {
+                emitPointerReceiverSetter(member.protocolName, property, member.kotlinName)
+            } else {
+                emitPointerReceiverGetter(member.protocolName, property, member.kotlinName)
+            }
         }
         builder.unindent()
         builder.appendLine("}")
@@ -153,28 +148,44 @@ class KotlinObjCProtocolBuilder(
     }
 
     /**
-     * A member collected for a pointer-backed receiver, with the protocol that declares it.
-     * The declaring protocol drives the type lowering so inherited members lower exactly as
-     * their declaring interface does.
+     * A single accessor collected for a pointer-backed receiver, with the protocol that declares
+     * it and its receiver-local Kotlin name. The declaring protocol drives the type lowering so
+     * inherited members lower exactly as their declaring interface does.
      */
     private data class ReceiverMember(
         val protocolName: String,
-        val signature: String,
+        val selector: String,
+        val parameterTypes: List<String>,
+        val kotlinName: String,
         val method: Declaration.ObjCMethod?,
         val property: Declaration.ObjCProperty?,
+        val isSetter: Boolean,
     )
 
     /**
      * Collects the full instance member surface a receiver of [decl] must implement: the
      * protocol's own members plus every inherited protocol ancestor's members. The traversal
      * replays [reserveInheritedCallables] exactly — visited protocols depth-first, parents
-     * before their children — so names allocated over this list match the interface-side
-     * allocations, and a child's re-declaration of an inherited signature wins (first seen).
+     * before their children, per-protocol signature dedup — allocating every name in that
+     * order, so the receiver's names match the interface-side allocations.
+     *
+     * A child's re-declaration replaces the collected inherited entry when it has the same
+     * selector and parameter types (same allocated name, child declaration wins), while a
+     * type-differing re-declaration is a distinct Kotlin overload and is collected alongside.
      */
-    private fun transitiveReceiverMembers(decl: Declaration.ObjCProtocol): List<ReceiverMember> {
+    private fun transitiveReceiverMembers(
+        decl: Declaration.ObjCProtocol,
+        callableNames: KotlinCallableNameAllocator,
+    ): List<ReceiverMember> {
         val collected = mutableListOf<ReceiverMember>()
         val visited = mutableSetOf<String>()
-        val emitted = mutableSetOf<String>()
+
+        fun upsert(member: ReceiverMember) {
+            val index = collected.indexOfFirst {
+                it.selector == member.selector && it.parameterTypes == member.parameterTypes
+            }
+            if (index >= 0) collected[index] = member else collected += member
+        }
 
         fun collectProtocol(protocolName: String) {
             if (!visited.add(protocolName)) return
@@ -187,24 +198,36 @@ class KotlinObjCProtocolBuilder(
 
             for (parentName in kotlinSuperProtocols(protocol)) collectProtocol(parentName)
 
+            val emitted = mutableSetOf<String>()
             for (method in protocol.methods()) {
                 if (method.isClassMethod()) continue
-                val signature = toplevel.objcMemberSignatureKey(false, method.selector())
-                if (emitted.add(signature)) {
-                    collected += ReceiverMember(protocol.name(), signature, method, null)
+                val selector = method.selector()
+                if (!emitted.add(toplevel.objcMemberSignatureKey(false, selector))) continue
+                val parameterTypes = method.parameters().map {
+                    lower(protocol.name(), selector, it.type()).kotlinType
                 }
+                val kotlinName = callableNames.allocate(selector, kotlinName(selector), parameterTypes)
+                upsert(ReceiverMember(protocol.name(), selector, parameterTypes, kotlinName, method, null, false))
             }
 
             for (property in protocol.properties()) {
                 if (property.isClassProperty()) continue
-                val getterSignature = toplevel.objcMemberSignatureKey(false, property.getterSelector())
-                if (emitted.add(getterSignature)) {
-                    collected += ReceiverMember(protocol.name(), getterSignature, null, property)
+                val getter = property.getterSelector()
+                if (emitted.add(toplevel.objcMemberSignatureKey(false, getter))) {
+                    val getterType = lower(protocol.name(), getter, property.type()).kotlinType
+                    val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList())
+                    upsert(ReceiverMember(protocol.name(), getter, emptyList(), getterName, null, property, false))
                 }
                 if (!property.isReadOnly()) {
-                    val setterSignature = toplevel.objcMemberSignatureKey(false, property.setterSelector())
-                    if (emitted.add(setterSignature)) {
-                        collected += ReceiverMember(protocol.name(), setterSignature, null, property)
+                    val setter = property.setterSelector()
+                    if (emitted.add(toplevel.objcMemberSignatureKey(false, setter))) {
+                        val setterType = lower(protocol.name(), setter, property.type()).kotlinType
+                        val setterName = callableNames.allocate(
+                            setter,
+                            kotlinName(setter.removeSuffix(":")),
+                            listOf(setterType),
+                        )
+                        upsert(ReceiverMember(protocol.name(), setter, listOf(setterType), setterName, null, property, true))
                     }
                 }
             }
@@ -217,13 +240,11 @@ class KotlinObjCProtocolBuilder(
     private fun emitPointerReceiverMethod(
         protocolName: String,
         method: Declaration.ObjCMethod,
-        callableNames: KotlinCallableNameAllocator,
+        functionName: String,
     ) {
         val selector = method.selector()
         val parameters = method.parameters()
         val returnLowering = lower(protocolName, selector, method.returnType())
-        val parameterTypes = parameters.map { lower(protocolName, selector, it.type()).kotlinType }
-        val functionName = callableNames.allocate(selector, kotlinName(selector), parameterTypes)
         val parameterList = parameters.mapIndexed { index, parameter ->
             val name = KotlinObjCClassBuilder.escapeIdentifier(parameter.name().ifEmpty { "arg$index" })
             "$name: ${lower(protocolName, selector, parameter.type()).kotlinType}"
@@ -246,44 +267,40 @@ class KotlinObjCProtocolBuilder(
         builder.appendLine()
     }
 
-    private fun emitPointerReceiverProperty(
+    private fun emitPointerReceiverGetter(
         protocolName: String,
         property: Declaration.ObjCProperty,
-        emitGetter: Boolean,
-        emitSetter: Boolean,
-        callableNames: KotlinCallableNameAllocator,
+        getterName: String,
     ) {
         val getterSelector = property.getterSelector()
         val propertyLowering = lower(protocolName, getterSelector, property.type())
-        if (emitGetter) {
-            val getterName = callableNames.allocate(getterSelector, kotlinName(getterSelector), emptyList())
-            toplevel.emitPlatformAvailability(builder, property)
-            builder.appendLine("override fun $getterName(): ${propertyLowering.kotlinType} {")
-            builder.indent()
-            builder.appendLine("val sel = ObjCRuntime.sel(\"$getterSelector\")")
-            val invocation = propertyLowering.invocation("ptr", "sel", "")
-            builder.appendLine(if (propertyLowering.isVoid) invocation else "return $invocation")
-            builder.unindent()
-            builder.appendLine("}")
-            builder.appendLine()
-        }
-        if (emitSetter) {
-            val setterSelector = property.setterSelector()
-            val setterName = callableNames.allocate(
-                setterSelector,
-                kotlinName(setterSelector.removeSuffix(":")),
-                listOf(propertyLowering.kotlinType),
-            )
-            toplevel.emitPlatformAvailability(builder, property)
-            builder.appendLine("override fun $setterName(value: ${propertyLowering.kotlinType}): Unit {")
-            builder.indent()
-            builder.appendLine("val sel = ObjCRuntime.sel(\"$setterSelector\")")
-            val argument = propertyLowering.lowerArgument("value")
-            builder.appendLine("ObjCRuntime.msgSend(null, ptr, sel, $argument)")
-            builder.unindent()
-            builder.appendLine("}")
-            builder.appendLine()
-        }
+        toplevel.emitPlatformAvailability(builder, property)
+        builder.appendLine("override fun $getterName(): ${propertyLowering.kotlinType} {")
+        builder.indent()
+        builder.appendLine("val sel = ObjCRuntime.sel(\"$getterSelector\")")
+        val invocation = propertyLowering.invocation("ptr", "sel", "")
+        builder.appendLine(if (propertyLowering.isVoid) invocation else "return $invocation")
+        builder.unindent()
+        builder.appendLine("}")
+        builder.appendLine()
+    }
+
+    private fun emitPointerReceiverSetter(
+        protocolName: String,
+        property: Declaration.ObjCProperty,
+        setterName: String,
+    ) {
+        val setterSelector = property.setterSelector()
+        val propertyLowering = lower(protocolName, setterSelector, property.type())
+        toplevel.emitPlatformAvailability(builder, property)
+        builder.appendLine("override fun $setterName(value: ${propertyLowering.kotlinType}): Unit {")
+        builder.indent()
+        builder.appendLine("val sel = ObjCRuntime.sel(\"$setterSelector\")")
+        val argument = propertyLowering.lowerArgument("value")
+        builder.appendLine("ObjCRuntime.msgSend(null, ptr, sel, $argument)")
+        builder.unindent()
+        builder.appendLine("}")
+        builder.appendLine()
     }
 
     /**

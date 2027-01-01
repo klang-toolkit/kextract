@@ -3715,6 +3715,7 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
             listOf(size),
             false,
         )
+        val childWidth = Declaration.parameter(Position.NO_POSITION, "width", longType)
         val childAllocate = Declaration.objcMethod(
             Position.NO_POSITION,
             "allocate",
@@ -3722,7 +3723,7 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
             false,
             longType,
             "long",
-            listOf(size),
+            listOf(childWidth),
             false,
         )
         val childPixelFormat = Declaration.objcMethod(
@@ -3774,8 +3775,9 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
             .substringAfter("private class KxChainTextureProtocolPointerReceiver")
             .substringBefore("fun MemorySegment.asKxChainTextureProtocol")
         receiver shouldContain "override fun pixelFormat(): Long"
-        // The child's own re-declaration of `allocate` wins over the parent's.
-        receiver shouldContain "override fun allocate(size: Long): Long"
+        // The child interface re-declares `allocate` with its own parameter spelling; the
+        // receiver override must match the child interface's declaration, not the parent's.
+        receiver shouldContain "override fun allocate(width: Long): Long"
         // The inherited parent property must be implemented for the receiver to compile.
         receiver shouldContain "override fun label(): Long"
 
@@ -3785,7 +3787,7 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
                 package test
 
                 class ChainConsumer : KxChainTextureProtocol {
-                    override fun allocate(size: Long): Long = size
+                    override fun allocate(width: Long): Long = width
                     override fun label(): Long = 0L
                     override fun pixelFormat(): Long = 0L
                 }
@@ -3876,6 +3878,72 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
         }
         exception.message shouldContain "KxMissingChainParent"
         exception.message shouldContain "not in the protocol catalogue"
+    }
+
+    "Receiver collects type-differing re-declarations across the chain" {
+        val longType = Type.primitive(Type.Primitive.Kind.Long)
+        val objectPointer = Type.pointer()
+        val parentSize = Declaration.parameter(Position.NO_POSITION, "size", longType)
+        val childObject = Declaration.parameter(Position.NO_POSITION, "obj", objectPointer)
+        val parentFoo = Declaration.objcMethod(
+            Position.NO_POSITION,
+            "foo",
+            "foo:",
+            false,
+            Type.primitive(Type.Primitive.Kind.Void),
+            "void",
+            listOf(parentSize),
+            false,
+        )
+        val childFoo = Declaration.objcMethod(
+            Position.NO_POSITION,
+            "foo",
+            "foo:",
+            false,
+            Type.primitive(Type.Primitive.Kind.Void),
+            "void",
+            listOf(childObject),
+            false,
+        )
+        val root = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainOverloadRootProtocol",
+            emptyList(),
+            listOf(parentFoo),
+            emptyList(),
+        )
+        val child = Declaration.objcProtocol(
+            Position.NO_POSITION,
+            "KxChainOverloadProtocol",
+            listOf(root.name()),
+            listOf(childFoo),
+            emptyList(),
+        )
+
+        val files = generateManualWithReceivers(listOf(root, child), setOf(child.name()))
+        val src = files.joinToString("\n") { it.contents }
+
+        val receiver = src
+            .substringAfter("private class KxChainOverloadProtocolPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxChainOverloadProtocol")
+        // The inherited Long overload and the child's MemorySegment overload are distinct
+        // Kotlin members; the receiver must implement both, not silently drop one.
+        receiver shouldContain "override fun foo(size: Long): Unit"
+        receiver shouldContain "override fun foo(obj: MemorySegment): Unit"
+
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                class ChainOverloadConsumer : KxChainOverloadProtocol {
+                    override fun foo(size: Long): Unit = Unit
+                    override fun foo(obj: MemorySegment): Unit = Unit
+                }
+            """.trimIndent(),
+        )
     }
 
     // ── ObjCRuntime toJavaString null safety ──────────────────────────────────
