@@ -151,6 +151,27 @@ class KotlinToplevelBuilder(
     var needsPlatformAvailability: Boolean = false
         private set
 
+    /** True when at least one typed-return protocol is active (requested + receiver + emitted). */
+    var needsObjCTypedReturnSupport = false
+        private set
+
+    /**
+     * The shared declaration-aware Objective-C return typer owned by this toplevel.
+     *
+     * Public (not internal) because kextract tests reference kmain types without a
+     * friend-path association; split-mode builders read it dynamically and never cache it.
+     */
+    val objcReturnTyper: ObjCReturnTyper
+        get() {
+            check(_typingContextInitialized || objcTypedReturnProtocols.isEmpty()) {
+                "Objective-C return typing context used before TOPLEVEL prescan"
+            }
+            return _objcReturnTyper
+        }
+
+    private var _objcReturnTyper = ObjCReturnTyper(ObjCTypeLowerer(this), ObjCReturnTypingContext.EMPTY)
+    private var _typingContextInitialized = false
+
     /** True when a LOOKUP val was generated (libraries were provided). */
     val hasLookup: Boolean get() = libraries.isNotEmpty() || win32Abi
 
@@ -193,7 +214,7 @@ class KotlinToplevelBuilder(
         add("${prefix}Subminor = ${version.subminor}")
     }
 
-    private fun String.asKotlinString(): String = buildString {
+    internal fun String.asKotlinString(): String = buildString {
         append('"')
         for (character in this@asKotlinString) {
             append(
@@ -435,6 +456,42 @@ class KotlinToplevelBuilder(
                         mainSlot, this, generatedObjCClassNames,
                         hierarchy, _objcClassCatalogue
                     )
+
+                    // Shared typed-return context: computed only now that the catalogues and
+                    // hierarchy are populated, and installed before any member emission or
+                    // builder reserve/replay below. emitted = catalogue keys minus generated
+                    // class names; receivers = emitted intersect receiver options;
+                    // active = receivers intersect typed options.
+                    //
+                    // Gated on the opt-in flag: flag-off generation must stay byte- and
+                    // error-identical, and the planner lowers every catalogued member, which
+                    // could otherwise surface raw lowering errors earlier than emission's
+                    // contextual wrappers (or fail on members emission never lowers).
+                    if (objcTypedReturnProtocols.isNotEmpty()) {
+                        val emittedProtocolNames = _objcProtocolCatalogue.keys - _generatedClassNames
+                        val receiverProtocolNames = emittedProtocolNames intersect objcProtocolReceivers
+                        val activeTypedProtocolNames = receiverProtocolNames intersect objcTypedReturnProtocols
+                        val provisionalContext = ObjCReturnTypingContext(
+                            emittedProtocolNames = emittedProtocolNames,
+                            receiverProtocolNames = receiverProtocolNames,
+                            requestedTypedProtocolNames = objcTypedReturnProtocols,
+                            activeTypedProtocolNames = activeTypedProtocolNames,
+                            forcedRawMembers = emptySet(),
+                            initialized = true,
+                        )
+                        val provisionalTyper = ObjCReturnTyper(ObjCTypeLowerer(this), provisionalContext)
+                        val forcedRawMembers = ObjCReturnTypingPlanner(
+                            _classHierarchy,
+                            _objcClassCatalogue,
+                            _objcProtocolCatalogue,
+                        ).forcedRawMembers(provisionalTyper)
+                        _objcReturnTyper = ObjCReturnTyper(
+                            ObjCTypeLowerer(this),
+                            provisionalContext.copy(forcedRawMembers = forcedRawMembers),
+                        )
+                        _typingContextInitialized = true
+                        needsObjCTypedReturnSupport = activeTypedProtocolNames.isNotEmpty()
+                    }
                 }
                 // Process all members
                 val deferred = if (decl.kind() == Declaration.Scoped.Kind.TOPLEVEL) {

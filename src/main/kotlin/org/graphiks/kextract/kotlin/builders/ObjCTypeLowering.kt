@@ -9,8 +9,11 @@ import org.graphiks.kextract.kotlin.utils.TypeMapper
  *
  * The same descriptor owns the public Kotlin type, FFM layout, downcall argument
  * carrier, and return reconstruction so those four views cannot drift apart.
+ *
+ * Public (not internal) because kextract tests reference kmain types without a
+ * friend-path association; the Task 4 typer tests assert on this descriptor directly.
  */
-internal data class ObjCTypeLowering(
+data class ObjCTypeLowering(
     val kotlinType: String,
     val layout: String,
     val isVoid: Boolean = false,
@@ -20,6 +23,24 @@ internal data class ObjCTypeLowering(
 ) {
     fun lowerArgument(name: String): String = argumentLowering(name)
     fun reconstruct(rawValue: String): String = returnReconstruction(rawValue)
+
+    /**
+     * Composable return-lowering operation: copies this descriptor replacing only
+     * [kotlinType] and the return reconstruction, retaining [layout], [isVoid],
+     * [returnsStructByValue], and the argument lowering so the typed return keeps the
+     * base layout/carrier/argument views.
+     */
+    internal fun withReturnType(
+        kotlinType: String,
+        returnReconstruction: (String) -> String,
+    ): ObjCTypeLowering = ObjCTypeLowering(
+        kotlinType = kotlinType,
+        layout = layout,
+        isVoid = isVoid,
+        returnsStructByValue = returnsStructByValue,
+        argumentLowering = argumentLowering,
+        returnReconstruction = returnReconstruction,
+    )
 
     fun invocation(receiver: String, selector: String, arguments: String): String {
         val raw = when {
@@ -32,8 +53,16 @@ internal data class ObjCTypeLowering(
     }
 }
 
-/** Builds [ObjCTypeLowering] descriptors without SDK-specific type allowlists. */
-internal class ObjCTypeLowerer(private val toplevel: KotlinToplevelBuilder) {
+/**
+ * Builds [ObjCTypeLowering] descriptors without SDK-specific type allowlists.
+ *
+ * Public (not internal) because the shared [ObjCReturnTyper] constructor takes this
+ * lowerer and kextract tests construct typers directly without a friend-path association.
+ */
+class ObjCTypeLowerer(private val toplevel: KotlinToplevelBuilder) {
+    /** Exposes the toplevel's Kotlin string-literal escaper to the shared return typer. */
+    internal fun kotlinStringLiteral(value: String): String = with(toplevel) { value.asKotlinString() }
+
     fun lower(type: Type): ObjCTypeLowering {
         if (isVoid(type)) {
             return ObjCTypeLowering("Unit", "null", isVoid = true)
