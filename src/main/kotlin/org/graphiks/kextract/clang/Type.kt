@@ -71,6 +71,13 @@ class Type internal constructor(segment: MemorySegment, owner: ClangDisposable) 
         return current
     }
 
+    fun objCProtocolRefCount(): Int = clang_Type_getNumObjCProtocolRefs(segment)
+
+    fun objCProtocolDecl(index: Int): Cursor =
+        Cursor(clang_Type_getObjCProtocolDecl(owner, segment, index), owner)
+
+    fun namedType(): Type = Type(clang_Type_getNamedType(owner, segment), owner)
+
     fun size(): Long {
         val res = clang_Type_getSizeOf(segment)
         if (TypeLayoutError.isError(res)) throw TypeLayoutError(res, "segment: $this")
