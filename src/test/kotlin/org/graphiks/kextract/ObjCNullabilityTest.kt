@@ -37,6 +37,26 @@ class ObjCNullabilityTest : FreeSpec({
         }
     }
 
+    fun macosSdkPath(): String {
+        val process = ProcessBuilder("xcrun", "--sdk", "macosx", "--show-sdk-path")
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+        check(process.waitFor() == 0) { "xcrun failed to locate the macOS SDK: $output" }
+        return output
+    }
+
+    fun metalProtocol(header: String, name: String): Declaration.ObjCProtocol {
+        val sdk = macosSdkPath()
+        return KextractTool.parse(
+            listOf("$sdk/System/Library/Frameworks/Metal.framework/Headers/$header"),
+            "-x", "objective-c",
+            "-F$sdk/System/Library/Frameworks",
+            "-isysroot", sdk,
+        ).members().filterIsInstance<Declaration.ObjCProtocol>()
+            .single { it.name() == name }
+    }
+
     "Parser: explicit ownership attributes" - {
         "ns_returns attributes are captured" {
             val protocol = parse(
@@ -129,6 +149,29 @@ class ObjCNullabilityTest : FreeSpec({
                 .returnNullability() shouldBe Declaration.ObjCNullability.NON_NULL
             protocol.properties().single { it.name() == "auditedProperty" }
                 .typeNullability() shouldBe Declaration.ObjCNullability.NON_NULL
+        }
+    }
+
+    "Parser: real Metal nullability" - {
+        "newFunctionWithName is nullable" {
+            val method = metalProtocol("MTLLibrary.h", "MTLLibrary")
+                .methods().single { it.selector() == "newFunctionWithName:" }
+            println("SPIKE newFunctionWithName=${method.returnNullability()}")
+            method.returnNullability() shouldBe Declaration.ObjCNullability.NULLABLE
+        }
+
+        "newCommandQueue is nullable" {
+            val method = metalProtocol("MTLDevice.h", "MTLDevice")
+                .methods().single { it.selector() == "newCommandQueue" }
+            println("SPIKE newCommandQueue=${method.returnNullability()}")
+            method.returnNullability() shouldBe Declaration.ObjCNullability.NULLABLE
+        }
+
+        "device is the nonnull control" {
+            val property = metalProtocol("MTLLibrary.h", "MTLLibrary")
+                .properties().single { it.name() == "device" }
+            println("SPIKE device=${property.typeNullability()}")
+            property.typeNullability() shouldBe Declaration.ObjCNullability.NON_NULL
         }
     }
 
