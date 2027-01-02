@@ -241,24 +241,38 @@ private fun macosSdkPath(): String {
 }
 
 private fun clangBuiltinIncludeDir(): String {
-    val llvmLibraryDir = System.getProperty("java.library.path").orEmpty()
+    val libraryDirs = System.getProperty("java.library.path").orEmpty()
         .split(File.pathSeparator)
         .map(::File)
-        .firstOrNull { dir ->
-            dir.parentFile?.let { home -> File(home, "bin/clang").isFile } == true
-        }
-        ?: error("LLVM library directory with a sibling bin/clang not found")
-    val llvmHome = llvmLibraryDir.parentFile
-        ?: error("LLVM home not found from ${llvmLibraryDir.absolutePath}")
-    val clang = File(llvmHome, "bin/clang")
-    val process = ProcessBuilder(clang.absolutePath, "-print-resource-dir")
-        .redirectErrorStream(true)
-        .start()
-    val output = process.inputStream.bufferedReader().use { it.readText().trim() }
-    check(process.waitFor() == 0) { "clang -print-resource-dir failed: $output" }
-    val include = File(output, "include")
-    check(File(include, "stdarg.h").isFile) { "stdarg.h not found in $include" }
-    return include.absolutePath
+    val llvmLibraryDir = libraryDirs.firstOrNull { dir ->
+        dir.parentFile?.let { home -> File(home, "bin/clang").isFile } == true
+    }
+    if (llvmLibraryDir != null) {
+        val llvmHome = llvmLibraryDir.parentFile
+            ?: error("LLVM home not found from ${llvmLibraryDir.absolutePath}")
+        val clang = File(llvmHome, "bin/clang")
+        val process = ProcessBuilder(clang.absolutePath, "-print-resource-dir")
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+        check(process.waitFor() == 0) { "clang -print-resource-dir failed: $output" }
+        val include = File(output, "include")
+        check(File(include, "stdarg.h").isFile) { "stdarg.h not found in $include" }
+        return include.absolutePath
+    }
+    for (dir in libraryDirs) {
+        val clangRoot = dir.parentFile?.let { home -> File(home, "lib/clang") } ?: continue
+        val include = clangRoot.listFiles()?.toList().orEmpty()
+            .filter { it.isDirectory }
+            .sortedBy { it.name }
+            .map { File(it, "include") }
+            .firstOrNull { File(it, "stdarg.h").isFile }
+        if (include != null) return include.absolutePath
+    }
+    error(
+        "LLVM builtin include directory not found in " +
+            libraryDirs.joinToString(File.pathSeparator) { it.absolutePath },
+    )
 }
 
 private fun MemberProbe.dump(): String = buildString {
@@ -435,6 +449,25 @@ class ObjCProtocolMetadataTest : FreeSpec({
             .single { it.name() == name }
         metalModelCache[key] = protocol
         return protocol
+    }
+
+    "clang builtin include resolution" - {
+        "uses packaged headers when bin/clang is absent" {
+            val previous = System.getProperty("java.library.path")
+            val root = Files.createTempDirectory("kextract_trimmed_llvm_").toFile()
+            try {
+                val libraryDir = File(root, "lib").apply { mkdirs() }
+                val includeDir = File(root, "lib/clang/22/include").apply { mkdirs() }
+                File(includeDir, "stdarg.h").writeText("/* packaged test header */")
+                System.setProperty("java.library.path", libraryDir.absolutePath)
+
+                clangBuiltinIncludeDir() shouldBe includeDir.absolutePath
+            } finally {
+                if (previous == null) System.clearProperty("java.library.path")
+                else System.setProperty("java.library.path", previous)
+                root.deleteRecursively()
+            }
+        }
     }
 
     "T1 direct id<P> forms across raw/attributed/canonical layers" - {
