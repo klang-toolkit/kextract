@@ -156,8 +156,10 @@ class KotlinObjCClassBuilder(
     ) {
         val selector = method.selector()
         val params = method.parameters()
-        val retType = method.returnType()
-        val retLowering = typeLowerer.lower(retType)
+        // Returns route through the shared typer (implicit property accessor methods
+        // included); every parameter stays on the raw typeLowerer below.
+        val retLowering = toplevel.objcReturnTyper.lowerMethod(method)
+        val returnSignature = toplevel.objcReturnTyper.signature(method)
         val retKotlin = retLowering.kotlinType
         val retSpelling = method.returnTypeSpelling()
 
@@ -174,6 +176,8 @@ class KotlinObjCClassBuilder(
         if (retSpelling.contains('<')) {
             builder.appendLine("/** @return $retSpelling */")
         }
+        // Approved marker for typed returns whose original nullability is UNSPECIFIED/INVALID.
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         // Instance methods (receiver == "ptr") are open to allow override in subclasses;
         // class methods in the companion object remain non-open.
         val parameterTypes = params.map { typeLowerer.lower(it.type()).kotlinType }
@@ -183,7 +187,7 @@ class KotlinObjCClassBuilder(
             jvmSafe,
             parameterTypes,
         )
-        val isMethodOverride = receiver == "ptr" && isOverride(selector, parameterTypes, retKotlin)
+        val isMethodOverride = receiver == "ptr" && isOverride(selector, parameterTypes, returnSignature)
         val openMod = if (receiver == "ptr") {
             if (isMethodOverride) "override " else "open "
         } else {
@@ -262,7 +266,10 @@ class KotlinObjCClassBuilder(
             if (nsStringParams[i]) "ObjCRuntime.newNSString(Arena.global(), $pName)" else pName
         }.joinToString(", ")
 
-        val retKotlin = typeLowerer.lower(method.returnType()).kotlinType
+        // Re-lower the return through the shared typer so forwarding overloads declare the
+        // same return type as the base method. NSString detection itself stays on the
+        // original raw type (isNSString above and in allocateNSStringMethodConveniences).
+        val retKotlin = toplevel.objcReturnTyper.lowerMethod(method).kotlinType
         val retDecl = if (retKotlin == "Unit") ": Unit" else ": $retKotlin"
 
         // Overload 1: NSString return → AsString suffix, raw (MemorySegment) params
@@ -384,8 +391,11 @@ class KotlinObjCClassBuilder(
 
     private fun emitProperty(prop: Declaration.ObjCProperty, callableNames: KotlinCallableNameAllocator) {
         val propName = prop.name()
-        val lowering = typeLowerer.lower(prop.type())
-        val retKotlin = lowering.kotlinType
+        // The getter routes through the shared typer; the setter keeps a separate raw
+        // lowering and never reuses the typed getter descriptor.
+        val getterLowering = toplevel.objcReturnTyper.lowerProperty(prop)
+        val returnSignature = toplevel.objcReturnTyper.signature(prop)
+        val retKotlin = getterLowering.kotlinType
         val getter = prop.getterSelector()
         val propTypeSpelling = prop.typeSpelling()
 
@@ -395,29 +405,32 @@ class KotlinObjCClassBuilder(
         if (propTypeSpelling.contains('<')) {
             builder.appendLine("/** @return $propTypeSpelling */")
         }
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList())
-        val getterMod = if (isOverride(getter, emptyList(), retKotlin)) "override " else "open "
+        val getterMod = if (isOverride(getter, emptyList(), returnSignature)) "override " else "open "
         val isOvrd = getterMod.startsWith("override")
         toplevel.emitPlatformAvailability(builder, prop)
         builder.appendLine("${getterMod}fun $getterName(): $retKotlin {")
         builder.indent()
         builder.appendLine("val sel = ObjCRuntime.sel(\"$getter\")")
-        val invocation = lowering.invocation("ptr", "sel", "")
-        builder.appendLine(if (lowering.isVoid) invocation else "return $invocation")
+        val invocation = getterLowering.invocation("ptr", "sel", "")
+        builder.appendLine(if (getterLowering.isVoid) invocation else "return $invocation")
         builder.unindent()
         builder.appendLine("}")
 
         var setterFnName: String? = null
         if (!prop.isReadOnly()) {
             val setter = prop.setterSelector()
-            val paramType = lowering.kotlinType
-            val valueExpr = lowering.lowerArgument("value")
+            // Setters always stay raw, even when the getter is typed.
+            val rawLowering = typeLowerer.lower(prop.type())
+            val paramType = rawLowering.kotlinType
+            val valueExpr = rawLowering.lowerArgument("value")
             setterFnName = callableNames.allocate(
                 setter,
                 kotlinName(setter.removeSuffix(":")),
                 listOf(paramType),
             )
-            val setterMod = if (isOverride(setter, listOf(paramType), "Unit")) "override " else "open "
+            val setterMod = if (isOverride(setter, listOf(paramType), ObjCReturnSignature("Unit", null, null))) "override " else "open "
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("${setterMod}fun $setterFnName(value: $paramType) {")
             builder.indent()
@@ -459,34 +472,40 @@ class KotlinObjCClassBuilder(
         val emitSetter = !prop.isReadOnly() && emittedClassMethods.add(toplevel.objcMemberSignatureKey(true, setter))
         if (!emitGetter && !emitSetter) return
 
-        val lowering = typeLowerer.lower(prop.type())
-        val returnKotlin = lowering.kotlinType
+        // The getter routes through the shared typer; the setter keeps a separate raw
+        // lowering and never reuses the typed getter descriptor.
+        val getterLowering = toplevel.objcReturnTyper.lowerProperty(prop)
+        val returnSignature = toplevel.objcReturnTyper.signature(prop)
+        val returnKotlin = getterLowering.kotlinType
         builder.appendLine("// @property (class) ${prop.name()}")
         if (prop.typeSpelling().contains('<')) {
             builder.appendLine("/** @return ${prop.typeSpelling()} */")
         }
 
         if (emitGetter) {
+            returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
             val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList())
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("fun $getterName(): $returnKotlin {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$getter\")")
-            val invocation = lowering.invocation("_class", "sel", "")
-            builder.appendLine(if (lowering.isVoid) invocation else "return $invocation")
+            val invocation = getterLowering.invocation("_class", "sel", "")
+            builder.appendLine(if (getterLowering.isVoid) invocation else "return $invocation")
             builder.unindent()
             builder.appendLine("}")
         }
 
         if (emitSetter) {
+            // Setters always stay raw, even when the getter is typed.
+            val rawLowering = typeLowerer.lower(prop.type())
             val setterName = callableNames.allocate(
                 setter,
                 kotlinName(setter.removeSuffix(":")),
-                listOf(returnKotlin),
+                listOf(rawLowering.kotlinType),
             )
-            val value = lowering.lowerArgument("value")
+            val value = rawLowering.lowerArgument("value")
             toplevel.emitPlatformAvailability(builder, prop)
-            builder.appendLine("fun $setterName(value: $returnKotlin) {")
+            builder.appendLine("fun $setterName(value: ${rawLowering.kotlinType}) {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$setter\")")
             builder.appendLine("ObjCRuntime.msgSend(null, _class, sel, $value)")
@@ -500,7 +519,8 @@ class KotlinObjCClassBuilder(
         val selector: String,
         val legacyName: String,
         val parameterTypes: List<String>,
-        val returnType: String,
+        /** The shared typer signature so override checks never compare recomputed strings. */
+        val returnSignature: ObjCReturnSignature,
     )
 
     /** Direct instance methods after removing property accessor duplicates. */
@@ -541,27 +561,28 @@ class KotlinObjCClassBuilder(
                     method.selector(),
                     methodCallableBaseName(method),
                     parameters,
-                    typeLowerer.lower(method.returnType()).kotlinType,
+                    toplevel.objcReturnTyper.signature(method),
                 ),
             )
         }
         for (property in directInstanceProperties(decl)) {
-            val lowering = typeLowerer.lower(property.type())
             add(
                 InstanceCallable(
                     property.getterSelector(),
                     kotlinName(property.getterSelector()),
                     emptyList(),
-                    lowering.kotlinType,
+                    toplevel.objcReturnTyper.signature(property),
                 ),
             )
             if (!property.isReadOnly()) {
+                // Setter parameter types stay on the raw lowering.
+                val rawSetterType = typeLowerer.lower(property.type()).kotlinType
                 add(
                     InstanceCallable(
                         property.setterSelector(),
                         kotlinName(property.setterSelector().removeSuffix(":")),
-                        listOf(lowering.kotlinType),
-                        "Unit",
+                        listOf(rawSetterType),
+                        ObjCReturnSignature("Unit", null, null),
                     ),
                 )
             }
@@ -613,31 +634,34 @@ class KotlinObjCClassBuilder(
     ) {
         for (method in directInstanceMethods(decl)) {
             val parameterTypes = method.parameters().map { typeLowerer.lower(it.type()).kotlinType }
-            val returnType = typeLowerer.lower(method.returnType()).kotlinType
+            val returnSignature = toplevel.objcReturnTyper.signature(method)
             val rawName = callableNames.allocate(
                 method.selector(),
                 methodCallableBaseName(method),
                 parameterTypes,
                 receiver,
             )
-            if (!isOverrideFromClass(decl.name(), method.selector(), parameterTypes, returnType)) {
+            if (!isOverrideFromClass(decl.name(), method.selector(), parameterTypes, returnSignature)) {
                 allocateNSStringMethodConveniences(method, rawName, callableNames, receiver)
             }
         }
 
         for (property in directInstanceProperties(decl)) {
-            val lowering = typeLowerer.lower(property.type())
             val getter = property.getterSelector()
             val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList(), receiver)
-            val getterOverrides = isOverrideFromClass(decl.name(), getter, emptyList(), lowering.kotlinType)
+            val getterOverrides = isOverrideFromClass(
+                decl.name(), getter, emptyList(), toplevel.objcReturnTyper.signature(property),
+            )
             val setterName = if (property.isReadOnly()) {
                 null
             } else {
                 val setter = property.setterSelector()
+                // Setter reservation stays on the raw property-type lowering.
+                val rawSetterType = typeLowerer.lower(property.type()).kotlinType
                 callableNames.allocate(
                     setter,
                     kotlinName(setter.removeSuffix(":")),
-                    listOf(lowering.kotlinType),
+                    listOf(rawSetterType),
                     receiver,
                 )
             }
@@ -649,18 +673,26 @@ class KotlinObjCClassBuilder(
 
     /**
      * Kotlin override is valid only when an ancestor emits the same raw Objective-C selector
-     * with the same Kotlin parameters and return type. Matching a legacy Kotlin name alone can
-     * bind an unrelated selector to the parent's Objective-C dispatch and is therefore invalid.
+     * with the same Kotlin parameters and a return signature compatible with the child's.
+     * Compatibility comes from the shared typer ([ObjCReturnTyper.isOverrideCompatible]) so
+     * legal typed narrowing (child NON_NULL over a nullable parent) still emits `override`;
+     * conflicting groups were already forced raw by the planner. Matching a legacy Kotlin
+     * name alone can bind an unrelated selector to the parent's Objective-C dispatch and is
+     * therefore invalid.
      */
-    private fun isOverride(selector: String, parameterTypes: List<String>, returnType: String): Boolean {
-        return isOverrideFromClass(_className, selector, parameterTypes, returnType)
+    private fun isOverride(
+        selector: String,
+        parameterTypes: List<String>,
+        returnSignature: ObjCReturnSignature,
+    ): Boolean {
+        return isOverrideFromClass(_className, selector, parameterTypes, returnSignature)
     }
 
     private fun isOverrideFromClass(
         className: String,
         selector: String,
         parameterTypes: List<String>,
-        returnType: String,
+        returnSignature: ObjCReturnSignature,
     ): Boolean {
         var current = classHierarchy[className]
         while (current != null) {
@@ -668,7 +700,7 @@ class KotlinObjCClassBuilder(
             if (parent != null && directInstanceCallables(parent).any { callable ->
                     callable.selector == selector &&
                         callable.parameterTypes == parameterTypes &&
-                        callable.returnType == returnType
+                        toplevel.objcReturnTyper.isOverrideCompatible(callable.returnSignature, returnSignature)
                 }
             ) {
                 return true
@@ -685,7 +717,7 @@ class KotlinObjCClassBuilder(
     private fun methodCallableBaseName(method: Declaration.ObjCMethod): String {
         val legacyName = kotlinName(method.selector())
         val parameterTypes = method.parameters().map { typeLowerer.lower(it.type()).kotlinType }
-        val returnType = typeLowerer.lower(method.returnType()).kotlinType
+        val returnType = toplevel.objcReturnTyper.lowerMethod(method).kotlinType
         return if (legacyName in JVM_OBJECT_METHODS && parameterTypes.isEmpty() && returnType == "Unit") {
             "${legacyName}ObjC"
         } else {

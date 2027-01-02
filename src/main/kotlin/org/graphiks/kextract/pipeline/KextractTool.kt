@@ -303,6 +303,7 @@ class KextractTool(private val logger: Logger) {
             options.useInitMethod, options.multiplatform,
             callbackBindings,
             options.objcProtocolReceivers,
+            options.objcTypedReturnProtocols,
             jvmNativeLibraries,
             jvmNativeBundleIndex,
             appendFunctions,

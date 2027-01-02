@@ -59,6 +59,25 @@ class Type internal constructor(segment: MemorySegment, owner: ClangDisposable) 
 
     fun kind0(): Int = CXType.kind(segment)
 
+    fun nullability0(): Int = clang_Type_getNullability(segment)
+
+    fun modifiedType(): Type = Type(clang_Type_getModifiedType(owner, segment), owner)
+
+    fun withoutAttributedTypes(): Type {
+        var current = this
+        while (current.kind() == TypeKind.Attributed) {
+            current = current.modifiedType()
+        }
+        return current
+    }
+
+    fun objCProtocolRefCount(): Int = clang_Type_getNumObjCProtocolRefs(segment)
+
+    fun objCProtocolDecl(index: Int): Cursor =
+        Cursor(clang_Type_getObjCProtocolDecl(owner, segment, index), owner)
+
+    fun namedType(): Type = Type(clang_Type_getNamedType(owner, segment), owner)
+
     fun size(): Long {
         val res = clang_Type_getSizeOf(segment)
         if (TypeLayoutError.isError(res)) throw TypeLayoutError(res, "segment: $this")

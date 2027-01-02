@@ -104,6 +104,33 @@ interface Declaration {
         fun properties(): List<ObjCProperty>
     }
 
+    /** Nullability of an Objective-C method return type or property type. */
+    enum class ObjCNullability {
+        NON_NULL,
+        NULLABLE,
+        UNSPECIFIED,
+        INVALID,
+    }
+
+    /**
+     * Structured protocol-qualified metadata for an Objective-C method return type or property
+     * type, captured from libclang protocol refs on the ObjC object layer.
+     *
+     * [protocolNames] holds the referenced protocol names in their deterministic observed order;
+     * a count greater than one remains available so the typer can reject the form as ambiguous.
+     * [isDirectId] is true when the refs sit at depth exactly 1 from an ObjC object pointer
+     * (direct `id<P>`), including typedef forms proven through the single canonical fallback.
+     * [EMPTY] marks indirect, ambiguous-erased, or unproven forms that must fall back raw.
+     */
+    data class ObjCProtocolQualifiedType(
+        val protocolNames: List<String> = emptyList(),
+        val isDirectId: Boolean = false,
+    ) {
+        companion object {
+            val EMPTY = ObjCProtocolQualifiedType()
+        }
+    }
+
     /** An Objective-C method (instance or class method). */
     interface ObjCMethod : Declaration {
         fun isClassMethod(): Boolean                 // true = class (+) method, false = instance (-)
@@ -113,6 +140,9 @@ interface Declaration {
         fun returnTypeSpelling(): String
         fun parameters(): List<Variable>
         fun isOptional(): Boolean                    // true for @optional protocol methods
+        fun returnNullability(): ObjCNullability = ObjCNullability.UNSPECIFIED
+        /** Structured protocol-qualified metadata of the return type; [ObjCProtocolQualifiedType.EMPTY] when unproven. */
+        fun returnProtocolQualifiedType(): ObjCProtocolQualifiedType = ObjCProtocolQualifiedType.EMPTY
     }
 
     /** An Objective-C property declaration (@property). */
@@ -127,6 +157,9 @@ interface Declaration {
         fun isClassProperty(): Boolean               // true for @property (class, ...)
         fun getterSelector(): String
         fun setterSelector(): String                 // empty if isReadOnly
+        fun typeNullability(): ObjCNullability = ObjCNullability.UNSPECIFIED
+        /** Structured protocol-qualified metadata of the property type; [ObjCProtocolQualifiedType.EMPTY] when unproven. */
+        fun typeProtocolQualifiedType(): ObjCProtocolQualifiedType = ObjCProtocolQualifiedType.EMPTY
     }
 
     /**
@@ -208,14 +241,18 @@ interface Declaration {
 
         fun objcMethod(
             pos: Position, name: String, selector: String, isClassMethod: Boolean,
-            returnType: Type, returnTypeSpelling: String, params: List<Variable>, isOptional: Boolean
-        ): ObjCMethod = DeclarationImpl.ObjCMethodImpl(isClassMethod, selector, returnType, returnTypeSpelling, params, isOptional, name, pos)
+            returnType: Type, returnTypeSpelling: String, params: List<Variable>, isOptional: Boolean,
+            returnNullability: ObjCNullability = ObjCNullability.UNSPECIFIED,
+            returnProtocolQualifiedType: ObjCProtocolQualifiedType = ObjCProtocolQualifiedType.EMPTY,
+        ): ObjCMethod = DeclarationImpl.ObjCMethodImpl(isClassMethod, selector, returnType, returnTypeSpelling, params, isOptional, returnNullability, returnProtocolQualifiedType, name, pos)
 
         fun objcProperty(
             pos: Position, name: String, type: Type, typeSpelling: String,
             isOptional: Boolean, isReadOnly: Boolean, getterSelector: String, setterSelector: String,
             isClassProperty: Boolean = false,
             isObjectiveCObjectReference: Boolean = false,
+            typeNullability: ObjCNullability = ObjCNullability.UNSPECIFIED,
+            typeProtocolQualifiedType: ObjCProtocolQualifiedType = ObjCProtocolQualifiedType.EMPTY,
         ): ObjCProperty = DeclarationImpl.ObjCPropertyImpl(
             type,
             typeSpelling,
@@ -225,6 +262,8 @@ interface Declaration {
             setterSelector,
             isClassProperty,
             isObjectiveCObjectReference,
+            typeNullability,
+            typeProtocolQualifiedType,
             name,
             pos,
         )
@@ -476,6 +515,8 @@ internal abstract class DeclarationImpl(
         private val _returnTypeSpelling: String,
         private val params: List<Declaration.Variable>,
         private val isOptional: Boolean,
+        private val returnNullability: Declaration.ObjCNullability,
+        private val returnProtocolQualifiedType: Declaration.ObjCProtocolQualifiedType,
         name: String, pos: Position
     ) : DeclarationImpl(name, pos), Declaration.ObjCMethod {
         override fun <R> accept(v: Declaration.Visitor<R>): R = v.visitDeclaration(this)
@@ -485,6 +526,9 @@ internal abstract class DeclarationImpl(
         override fun returnTypeSpelling(): String = _returnTypeSpelling
         override fun parameters(): List<Declaration.Variable> = params
         override fun isOptional(): Boolean = isOptional
+        override fun returnNullability(): Declaration.ObjCNullability = returnNullability
+        override fun returnProtocolQualifiedType(): Declaration.ObjCProtocolQualifiedType =
+            returnProtocolQualifiedType
     }
 
     class ObjCPropertyImpl(
@@ -496,6 +540,8 @@ internal abstract class DeclarationImpl(
         private val setterSelector: String,
         private val isClassProperty: Boolean,
         private val isObjectiveCObjectReference: Boolean,
+        private val typeNullability: Declaration.ObjCNullability,
+        private val typeProtocolQualifiedType: Declaration.ObjCProtocolQualifiedType,
         name: String, pos: Position
     ) : DeclarationImpl(name, pos), Declaration.ObjCProperty {
         override fun <R> accept(v: Declaration.Visitor<R>): R =
@@ -508,6 +554,9 @@ internal abstract class DeclarationImpl(
         override fun isClassProperty(): Boolean = isClassProperty
         override fun getterSelector(): String = getterSelector
         override fun setterSelector(): String = setterSelector
+        override fun typeNullability(): Declaration.ObjCNullability = typeNullability
+        override fun typeProtocolQualifiedType(): Declaration.ObjCProtocolQualifiedType =
+            typeProtocolQualifiedType
     }
 
     // ── Attribute record classes ───────────────────────────────────────────

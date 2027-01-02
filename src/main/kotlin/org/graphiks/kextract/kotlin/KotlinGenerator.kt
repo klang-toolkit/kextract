@@ -85,6 +85,7 @@ class KotlinGenerator {
         multiplatform: Boolean = false,
         callbackBindings: ValidatedCallbackBindings = ValidatedCallbackBindings.EMPTY,
         objcProtocolReceivers: Set<String> = emptySet(),
+        objcTypedReturnProtocols: Set<String> = emptySet(),
         appendFunctions: Set<String> = emptySet(),
         appendVars: Set<String> = emptySet(),
         referenceFiles: List<KotlinSourceFile>? = null,
@@ -102,6 +103,7 @@ class KotlinGenerator {
         multiplatform,
         callbackBindings,
         objcProtocolReceivers,
+        objcTypedReturnProtocols,
         libraries,
         KotlinJvmNativeBundleIndex(emptyList()),
         appendFunctions,
@@ -123,12 +125,16 @@ class KotlinGenerator {
         multiplatform: Boolean = false,
         callbackBindings: ValidatedCallbackBindings = ValidatedCallbackBindings.EMPTY,
         objcProtocolReceivers: Set<String> = emptySet(),
+        objcTypedReturnProtocols: Set<String> = emptySet(),
         jvmNativeLibraries: List<Options.Library>,
         jvmNativeBundleIndex: KotlinJvmNativeBundleIndex,
         appendFunctions: Set<String> = emptySet(),
         appendVars: Set<String> = emptySet(),
         referenceFiles: List<KotlinSourceFile>? = null,
     ): List<KotlinSourceFile> {
+        require(objcTypedReturnProtocols.isEmpty() || !multiplatform) {
+            "--objc-typed-return-protocol is not supported with --multiplatform"
+        }
         val appendRequested = appendFunctions.isNotEmpty() || appendVars.isNotEmpty()
         require(!appendRequested || splitOutput) { "--append-function/--append-var require splitOutput" }
         require(!appendRequested || !multiplatform) {
@@ -183,6 +189,7 @@ class KotlinGenerator {
         val toplevel = KotlinToplevelBuilder(
             targetPackage, className, headerName, libraries, useSystemLoadLibrary, splitOutput, variadicArgs,
             win32Mode, dllMap, useInitMethod, objcProtocolReceivers,
+            objcTypedReturnProtocols,
             appendFunctions,
             appendVars,
         )
@@ -190,7 +197,9 @@ class KotlinGenerator {
         val files = toplevel.getFiles().toMutableList().apply {
             if (toplevel.needsPlatformAvailability) add(PlatformAvailabilityTemplate.generate(targetPackage))
             if (toplevel.needsObjCRuntime) {
-                add(ObjCRuntimeTemplate.generate(targetPackage))
+                // The typed-return carrier is conditional: default false keeps the exact legacy
+                // ObjCRuntime.kt bytes; only an active typed protocol set adds it.
+                add(ObjCRuntimeTemplate.generate(targetPackage, toplevel.needsObjCTypedReturnSupport))
                 add(ObjCSubclassingTemplate.generate(targetPackage))
             }
         }

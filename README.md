@@ -62,6 +62,7 @@ kextract [OPTIONS] headers...
 | `--include-objc-class <name>` | | Include a specific ObjC class |
 | `--include-objc-protocol <name>` | | Include a specific ObjC protocol |
 | `--objc-protocol-receiver <name>` | | Generate a pointer-backed adapter (`XxxPointerReceiver` + `MemorySegment.asXxx()`) for the named protocol; protocols with inherited parents emit the full inherited surface |
+| `--objc-typed-return-protocol <name>` | | Opt-in (repeatable): emit direct single-protocol `id<P>` returns as the borrowed receiver type. Requires the matching `--objc-protocol-receiver <name>`; parameters/setters stay raw; rejected with `--multiplatform`. See "Typed returns" below |
 | `--include-objc-category `*`ClassName_CategoryName`* | | Include a specific ObjC category |
 | `--split-output` | | Generate one file per ObjC class + separate files for enums/options/types; required by `--append-function`/`--append-var` |
 | `--append-function <name>` | | Route an included function to the append-only split pool (repeatable; requires `--split-output`) |
@@ -165,6 +166,23 @@ All ObjC object references are `MemorySegment`; the ObjC runtime (`objc_msgSend`
 ### Protocol receivers
 
 `--objc-protocol-receiver <name>` emits, next to the protocol interface, a `private class XxxPointerReceiver(private val ptr: MemorySegment) : Xxx` adapter plus a `fun MemorySegment.asXxx(): Xxx` extension, so a borrowed Objective-C object can call the protocol surface without manual `msgSend`. Protocols that inherit other protocols are accepted: the adapter emits the full inherited surface (parents-first, a child's re-declaration wins), with names aligned to the declaring interfaces. Parent protocols need no receiver of their own — the child adapter is self-sufficient.
+
+### Typed returns (opt-in)
+
+`--objc-typed-return-protocol <name>` (repeatable) is the opt-in companion to `--objc-protocol-receiver <name>`. A return is typed only when it is a **direct single-protocol** `id<P>` return **and** `P` is named by **both** flags (and is actually emitted — not skipped, filtered, or colliding with a generated class name); every other return stays raw `MemorySegment`. Typed returns apply to every ObjC emission path — class wrappers, protocol interfaces, pointer receivers, protocol-requirement extensions on adopting classes, and category extensions — in both single-file and `--split-output` mode, and the append reference pass shares the same `Options`.
+
+- **Scope and raw fallbacks.** Multi-protocol `id<P1, P2>`, indirect `id<P> *`, class pointers, lightweight generics, and unproven typedef forms stay raw. Override conflicts (invalid nullability widening or typed/raw mismatches across a redeclaration group, including co-parent protocol diamonds) force the whole connected group raw so the generated Kotlin always compiles.
+- **Parameters and setters stay raw.** Only returns are affected — method parameters and property setters always remain raw `MemorySegment`, even when the getter is typed.
+- **NULL policy.** A declared-`NON_NULL` return becomes `P`, and a native NULL throws `IllegalStateException` naming the selector and protocol; `NULLABLE`, `UNSPECIFIED`, and `INVALID` returns become `P?`, and a native NULL maps to `null` (UNSPECIFIED/INVALID also render a KDoc marker on the declaration).
+- **Borrowed ownership.** Adapters are borrowed and non-retaining: the typed reconstruction wraps the single native message send and adds no `retain`/`release`/`autorelease` call. `new`/`alloc`/`copy`/`mutableCopy` results remain caller-released +1 through the explicit unwrap; no ownership is inferred from selector names or `NSReturns*` attributes.
+- **Explicit unwrap.** When at least one protocol is active, `ObjCRuntime.kt` gains an internal `ObjCTypedReturnReceiver` carrier, generated pointer receivers implement it, and each active protocol gets `fun P.asMemorySegment(): MemorySegment` next to its `MemorySegment.asP()` wrapper. The unwrap returns the original borrowed segment without transferring ownership; a foreign Kotlin implementation of `P` that does not wrap a native receiver throws `IllegalArgumentException("Object does not wrap a native <P> receiver")`. No carrier or unwrap is emitted when the active set is empty (flag off, receiver-only, or unknown/filtered names), and flag-off output is byte-identical.
+- **Modes.** Combining the flag with `--multiplatform` is rejected with `IllegalArgumentException: --objc-typed-return-protocol is not supported with --multiplatform`. Unknown, filtered, or unemitted protocol names are accepted no-ops with byte-identical output.
+
+```bash
+kextract --objc \
+  --objc-protocol-receiver Drawable --objc-typed-return-protocol Drawable \
+  --output gen Shape.h
+```
 
 ### Example
 

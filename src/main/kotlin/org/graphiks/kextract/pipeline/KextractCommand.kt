@@ -97,6 +97,11 @@ class KextractCommand(private val logger: Logger) : CliktCommand(name = "kextrac
         metavar = "NAME",
         help = "Generate a pointer-backed receiver adapter for an included ObjC protocol",
     ).multiple()
+    val objcTypedReturnProtocols by option(
+        "--objc-typed-return-protocol",
+        metavar = "NAME",
+        help = "Replace selected direct id<P> ObjC returns with the emitted borrowed protocol receiver type",
+    ).multiple()
 
     // ── Append-only split routing ────────────────────────────────────────────
 
@@ -250,6 +255,9 @@ class KextractCommand(private val logger: Logger) : CliktCommand(name = "kextrac
         if (allow64BitScalars && !multiplatform) {
             throw IllegalArgumentException("--allow-64-bit-scalars requires --multiplatform")
         }
+        if (objcTypedReturnProtocols.isNotEmpty() && multiplatform) {
+            throw IllegalArgumentException("--objc-typed-return-protocol is not supported with --multiplatform")
+        }
         val callbackBindings = callbackBindingsPath?.let {
             CallbackBindingsLoader.load(Path.of(it))
         }
@@ -280,6 +288,7 @@ class KextractCommand(private val logger: Logger) : CliktCommand(name = "kextrac
             allowNonVoidCallbacks = allowNonVoidCallbacks,
             restrictToHeaderPaths = restrictToHeaderPaths,
             objcProtocolReceivers = objcProtocolReceivers.toSet(),
+            objcTypedReturnProtocols = objcTypedReturnProtocols.toSet(),
             appendFunctions      = appendFunctions.toSet(),
             appendVars           = appendVars.toSet(),
         )

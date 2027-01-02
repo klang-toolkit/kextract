@@ -18,6 +18,10 @@ import org.graphiks.kextract.clang.PrintingPolicy
 import org.graphiks.kextract.clang.PrintingPolicyProperty
 import org.graphiks.kextract.clang.SourceLocation
 import org.graphiks.kextract.clang.TypeKind
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_NonNull
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_Nullable
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_NullableResult
+import org.graphiks.kextract.clang.libclang.CXTypeNullability_Unspecified
 import org.graphiks.kextract.DeclarationImpl.AnonymousStruct
 import org.graphiks.kextract.DeclarationImpl.ClangAlignOf
 import org.graphiks.kextract.DeclarationImpl.ClangUnnamedRecord
@@ -611,10 +615,12 @@ internal class TreeMaker {
         // Return type — use clang_getCursorResultType (c.type() returns Invalid for ObjC methods)
         val resultClangType = c.resultType()
         val returnType = toType(resultClangType)
-        val returnTypeSpelling = resultClangType.spelling()
+        val returnTypeSpelling = resultClangType.withoutAttributedTypes().spelling()
         return addAttributes(Declaration.objcMethod(
             CursorPosition.of(c), selector, selector, isClassMethod,
-            returnType, returnTypeSpelling, params, c.isObjCOptional()
+            returnType, returnTypeSpelling, params, c.isObjCOptional(),
+            returnNullability = nullabilityOf(resultClangType),
+            returnProtocolQualifiedType = protocolQualifiedTypeOf(resultClangType),
         ), c) as Declaration.ObjCMethod
     }
 
@@ -625,7 +631,7 @@ internal class TreeMaker {
         val isClassProperty = (attrs and 4096) != 0 // CXObjCPropertyAttr_class = 4096
         val propClangType = c.type()
         val type = toType(propClangType)
-        val typeSpelling = propClangType.spelling()
+        val typeSpelling = propClangType.withoutAttributedTypes().spelling()
         val propName = c.spelling()
         val getter = c.getObjCPropertyGetterName().ifEmpty { propName }
         val setter = if (isReadOnly) "" else
@@ -636,6 +642,8 @@ internal class TreeMaker {
             CursorPosition.of(c), propName, type, typeSpelling,
             c.isObjCOptional(), isReadOnly, getter, setter, isClassProperty,
             isObjectiveCObjectReference(propClangType),
+            typeNullability = nullabilityOf(propClangType),
+            typeProtocolQualifiedType = protocolQualifiedTypeOf(propClangType),
         ), c) as Declaration.ObjCProperty
     }
 
@@ -653,5 +661,121 @@ internal class TreeMaker {
             TypeKind.ObjCTypeParam -> true
             else -> false
         }
+    }
+
+    private fun nullabilityOf(
+        type: org.graphiks.kextract.clang.Type,
+    ): Declaration.ObjCNullability = when (type.nullability0()) {
+        CXTypeNullability_NonNull() -> Declaration.ObjCNullability.NON_NULL
+        CXTypeNullability_Nullable(), CXTypeNullability_NullableResult() ->
+            Declaration.ObjCNullability.NULLABLE
+        CXTypeNullability_Unspecified() -> Declaration.ObjCNullability.UNSPECIFIED
+        else -> Declaration.ObjCNullability.INVALID
+    }
+
+    /**
+     * Captures structured protocol-qualified metadata for an ObjC method return or property type.
+     *
+     * Implements the Task 1 observed mechanics ratified by the user (see
+     * stage2-evidence/metadata-probes.md): protocol refs are reported only on the ObjCObject layer
+     * reached via getPointeeType() from an ObjCObjectPointer layer; direct id<P> is depth 1 while
+     * pointer-to-id<P> is depth >= 2 and stays raw. Attributed sugar unwraps via modifiedType();
+     * namedType() is a no-op for typedef sugar on this libclang, so typedef forms reach refs only
+     * through the single canonical fallback, which preserves outer pointer depth. Nullability is
+     * never read here — it stays on the original sugared type via nullabilityOf().
+     */
+    private fun protocolQualifiedTypeOf(
+        type: org.graphiks.kextract.clang.Type,
+    ): Declaration.ObjCProtocolQualifiedType {
+        val empty = Declaration.ObjCProtocolQualifiedType.EMPTY
+        var current = type
+        val visited = mutableListOf<org.graphiks.kextract.clang.Type>()
+        var sawTypedef = false
+        var hops = 0
+        var objectPointer: org.graphiks.kextract.clang.Type? = null
+        while (hops < MAX_PROTOCOL_WALK_HOPS) {
+            if (current.isInvalid()) return empty
+            if (visited.any { it.equalType(current) }) return empty
+            visited.add(current)
+            when (current.kind()) {
+                TypeKind.Attributed -> {
+                    current = current.modifiedType()
+                    hops++
+                }
+                TypeKind.Typedef -> {
+                    // namedType() does not unwrap typedef sugar here; use the canonical fallback.
+                    sawTypedef = true
+                    break
+                }
+                TypeKind.ObjCObjectPointer -> {
+                    objectPointer = current
+                    break
+                }
+                else -> return empty // Outer C pointer or any other indirect form stays raw.
+            }
+        }
+        if (objectPointer != null) {
+            // Direct non-typedef form: refs must sit at depth exactly 1; no canonical fallback.
+            return captureDirectProtocolRefs(objectPointer) ?: empty
+        }
+        if (hops >= MAX_PROTOCOL_WALK_HOPS || !sawTypedef) return empty
+        // Single canonical fallback for typedef / attributed-typedef forms (T1/T3). Canonicalization
+        // must yield an ObjCObjectPointer — it never strips an outer C pointer — with refs at pointee1.
+        val canonical = type.canonicalType()
+        if (canonical.isInvalid() || canonical.kind() != TypeKind.ObjCObjectPointer) return empty
+        return captureDirectProtocolRefs(canonical) ?: empty
+    }
+
+    /**
+     * Follows getPointeeType() through at most [MAX_PROTOCOL_POINTEE_HOPS] pointer hops from an
+     * ObjCObjectPointer candidate. Protocol refs are accepted only on an ObjCObject layer at depth
+     * exactly 1; refs at any other depth are indirect and return null (raw fallback).
+     */
+    private fun captureDirectProtocolRefs(
+        objectPointer: org.graphiks.kextract.clang.Type,
+    ): Declaration.ObjCProtocolQualifiedType? {
+        var current = objectPointer
+        for (depth in 1..MAX_PROTOCOL_POINTEE_HOPS) {
+            val kind = current.kind()
+            if (kind != TypeKind.Pointer && kind != TypeKind.ObjCObjectPointer) break
+            val next = current.getPointeeType()
+            if (next.isInvalid()) break
+            if (next.kind() == TypeKind.ObjCObject) {
+                val refCount = next.objCProtocolRefCount()
+                if (refCount > 0) {
+                    if (depth != 1) return null // Refs deeper than depth 1 are indirect.
+                    return captureProtocolRefs(next, refCount)
+                }
+            }
+            current = next
+        }
+        return null
+    }
+
+    /**
+     * Validates every ref cursor kind (ObjCProtocolDecl) and USR (nonempty, distinct) during
+     * capture; any invalid or duplicate ref voids the capture so the form falls back raw.
+     * Protocol names keep their deterministic observed order so count > 1 stays available for
+     * ambiguity rejection.
+     */
+    private fun captureProtocolRefs(
+        layer: org.graphiks.kextract.clang.Type,
+        refCount: Int,
+    ): Declaration.ObjCProtocolQualifiedType? {
+        val names = mutableListOf<String>()
+        val usrs = mutableSetOf<String>()
+        for (index in 0 until refCount) {
+            val decl = layer.objCProtocolDecl(index)
+            if (decl.kind() != CursorKind.ObjCProtocolDecl) return null
+            val usr = decl.USR()
+            if (usr.isEmpty() || !usrs.add(usr)) return null
+            names.add(decl.spelling())
+        }
+        return Declaration.ObjCProtocolQualifiedType(names, isDirectId = true)
+    }
+
+    private companion object {
+        const val MAX_PROTOCOL_WALK_HOPS = 32
+        const val MAX_PROTOCOL_POINTEE_HOPS = 4
     }
 }

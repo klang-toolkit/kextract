@@ -40,6 +40,13 @@ data class Options(
     val restrictToHeaderPaths: Boolean = false,
     /** Objective-C protocols for which a pointer-backed receiver adapter is generated. */
     val objcProtocolReceivers: Set<String> = emptySet(),
+    /**
+     * Objective-C protocols whose direct single-protocol `id<P>` returns are emitted as the
+     * borrowed protocol receiver type. Opt-in and repeatable; a return is typed only when its
+     * protocol is also present in [objcProtocolReceivers] and is actually emitted. Parameters
+     * and property setters always remain raw. Rejected with multiplatform generation.
+     */
+    val objcTypedReturnProtocols: Set<String> = emptySet(),
     val appendFunctions: Set<String> = emptySet(),
     val appendVars: Set<String> = emptySet(),
 ) {

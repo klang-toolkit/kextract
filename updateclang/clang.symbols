@@ -402,6 +402,7 @@
 --include-constant CXTypeNullability_Invalid
 --include-constant CXTypeNullability_NonNull
 --include-constant CXTypeNullability_Nullable
+--include-constant CXTypeNullability_NullableResult
 --include-constant CXTypeNullability_Unspecified
 --include-constant CXType_Accum
 --include-constant CXType_Attributed
@@ -548,6 +549,11 @@
 --include-function clang_PrintingPolicy_setProperty
 --include-function clang_Range_isNull
 --include-function clang_Type_getAlignOf
+--include-function clang_Type_getModifiedType
+--include-function clang_Type_getNamedType
+--include-function clang_Type_getNullability
+--include-function clang_Type_getNumObjCProtocolRefs
+--include-function clang_Type_getObjCProtocolDecl
 --include-function clang_Type_getOffsetOf
 --include-function clang_Type_getSizeOf
 --include-function clang_Type_getValueType
