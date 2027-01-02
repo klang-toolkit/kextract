@@ -388,6 +388,23 @@ class ObjCTypedReturnTest : FreeSpec({
         @end
     """.trimIndent()
 
+    /** Readwrite class properties: typed class getter with a raw class setter (Task 7 N-2). */
+    val classPropertyFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxClassPropProto
+        @property (readwrite, class) _Nonnull id<KxProvider> sharedProvider;
+        @end
+        @interface KxClassPropHost <KxClassPropProto>
+        @end
+        @interface KxClassPropCatHost
+        @end
+        @interface KxClassPropCatHost (KxClassPropCategory)
+        @property (readwrite, class) _Nullable id<KxProvider> categorySharedProvider;
+        @end
+    """.trimIndent()
+
     // ── Parse helpers (real libclang, cached per fixture) ─────────────────────
 
     val modelCache = mutableMapOf<String, Declaration.Scoped>()
@@ -1561,6 +1578,24 @@ class ObjCTypedReturnTest : FreeSpec({
             expectAbsent(src, "fun KxCatHost.categoryProperty(): MemorySegment", "no raw twin for category getter")
             expectAbsent(src, "fun KxCatHost_categoryClassProvider(): MemorySegment", "no raw twin for category class method")
             expectAbsent(src, "setCategoryReadwrite(categoryReadwrite: KxProvider", "category setter parameter never typed")
+        }
+
+        "typed class-property getter keeps the class-property setter raw (Task 7 N-2)" {
+            val src = generateAll(
+                classPropertyFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            // Requirement class-property getter routes through the typer; the class setter stays raw.
+            expectContains(src, "fun KxClassPropHost_sharedProvider(): KxProvider {", "requirement class-property getter typed NON_NULL")
+            expectContains(src, "fun KxClassPropHost_setSharedProvider(value: MemorySegment) {", "requirement class-property setter stays raw")
+            expectAbsent(src, "setSharedProvider(value: KxProvider", "requirement class setter parameter never typed")
+            // Category class-property getter routes through the typer; the class setter stays raw.
+            // The category builder emits class accessors in class-method style (parameter named
+            // after the property, explicit Unit return), so the raw setter reads differently.
+            expectContains(src, "fun KxClassPropCatHost_categorySharedProvider(): KxProvider? {", "category class-property getter typed NULLABLE")
+            expectContains(src, "fun KxClassPropCatHost_setCategorySharedProvider(categorySharedProvider: MemorySegment)", "category class-property setter stays raw")
+            expectAbsent(src, "setCategorySharedProvider(categorySharedProvider: KxProvider", "category class setter parameter never typed")
         }
 
         "UNSPECIFIED and INVALID markers render in requirement and category emission paths" {

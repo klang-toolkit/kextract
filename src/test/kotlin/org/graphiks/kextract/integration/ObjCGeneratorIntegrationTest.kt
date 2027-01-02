@@ -4773,6 +4773,64 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
         ) shouldBe true
     }
 
+    "Typed returns: an inherited child receiver unwraps through the active parent protocol (Task 7 N-2)" {
+        val files = generateAllTyped(
+            """
+                @protocol KxUnwrapParent
+                - (long)value;
+                @end
+                @protocol KxUnwrapChild <KxUnwrapParent>
+                - (long)extra;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxUnwrapParent", "KxUnwrapChild"),
+            typed = setOf("KxUnwrapParent"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+        // Only the active parent protocol gets an unwrap extension.
+        expectContains(src, "fun KxUnwrapParent.asMemorySegment(): MemorySegment =", "unwrap emitted for the active parent protocol")
+        expectAbsent(src, "fun KxUnwrapChild.asMemorySegment()", "no unwrap for the receiver-only child protocol")
+        // Every receiver implements the shared carrier, including the inherited child adapter.
+        expectContains(src,
+            "private class KxUnwrapChildPointerReceiver(private val ptr: MemorySegment) : KxUnwrapChild, ObjCTypedReturnReceiver {",
+            "inherited child receiver implements the shared carrier")
+
+        compileAndInvokeBoolean(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+                import java.lang.foreign.ValueLayout
+                import java.util.UUID
+
+                fun inheritedChildUnwrapThroughParent(): Boolean {
+                    val suffix = UUID.randomUUID().toString().replace('-', '_')
+                    val valueClassName = "KxUnwrapValue_" + suffix
+                    val valueCls = ObjCSubclassing.allocateClass("NSObject", valueClassName)
+                    ObjCSubclassing.registerClass(valueCls)
+                    val valuePtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(valueClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+                    return try {
+                        // Wrap the borrowed pointer with the CHILD protocol receiver.
+                        val child: KxUnwrapChild = valuePtr.asKxUnwrapChild()
+                        // View the inherited adapter through the ACTIVE PARENT protocol and unwrap;
+                        // the shared carrier returns the original segment with no concrete-receiver cast.
+                        val asParent: KxUnwrapParent = child
+                        val unwrapped: MemorySegment = asParent.asMemorySegment()
+                        unwrapped == valuePtr
+                    } finally {
+                        ObjCRuntime.msgSend(null, valuePtr, ObjCRuntime.sel("release"))
+                    }
+                }
+            """.trimIndent(),
+            "inheritedChildUnwrapThroughParent",
+        ) shouldBe true
+    }
+
     "Typed returns: category returns execute typed against native objects" {
         val files = generateAllTyped(
             """
