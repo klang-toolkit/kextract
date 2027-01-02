@@ -1,6 +1,7 @@
 package org.graphiks.kextract
 
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.core.annotation.EnabledIf
 import io.kotest.core.annotation.MacCondition
 import io.kotest.core.spec.style.FreeSpec
@@ -303,6 +304,9 @@ class ObjCTypedReturnTest : FreeSpec({
         @protocol KxGenPWChild <KxGenPWBase>
         - (_Nullable id<KxProvider>)protoItem;
         @end
+        @protocol KxGenControl
+        - (_Nonnull id<KxProvider>)controlItem;
+        @end
     """.trimIndent()
 
     /** UNSPECIFIED/INVALID/NON_NULL returns for the KDoc marker assertions. */
@@ -351,6 +355,36 @@ class ObjCTypedReturnTest : FreeSpec({
         @end
         @protocol KxSplitProto
         - (_Nonnull id<KxProvider>)protoItem;
+        @end
+    """.trimIndent()
+
+    /** Requirement + category returns (instance/class, method/property) for Task 6 wiring. */
+    val requirementCategoryFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxReqProto
+        - (_Nonnull id<KxProvider>)requiredProvider;
+        - (_Nullable id<KxProvider>)nullableProvider;
+        - (_Null_unspecified id<KxProvider>)requiredUnspecified;
+        - (id<KxProvider>)requiredInvalid;
+        + (_Nonnull id<KxProvider>)requiredClassProvider;
+        @property (readonly) _Nonnull id<KxProvider> requiredProperty;
+        @property (readwrite) _Nullable id<KxProvider> readwriteProperty;
+        @property (readonly, class) _Nonnull id<KxProvider> requiredClassProperty;
+        @end
+        @interface KxReqHost <KxReqProto>
+        @end
+        @interface KxCatHost
+        @end
+        @interface KxCatHost (KxTypedCategory)
+        - (_Nonnull id<KxProvider>)categoryProvider;
+        - (_Null_unspecified id<KxProvider>)categoryUnspecified;
+        - (id<KxProvider>)categoryInvalid;
+        + (_Nonnull id<KxProvider>)categoryClassProvider;
+        @property (readonly) _Nullable id<KxProvider> categoryProperty;
+        @property (readwrite) _Nonnull id<KxProvider> categoryReadwrite;
+        @property (readonly, class) _Nullable id<KxProvider> categoryClassProperty;
         @end
     """.trimIndent()
 
@@ -464,6 +498,21 @@ class ObjCTypedReturnTest : FreeSpec({
     ): ObjCReturnTyper = ObjCReturnTyper(ObjCTypeLowerer(toplevel), context)
 
     fun String.occurrenceCount(substring: String): Int = split(substring).size - 1
+
+    /**
+     * Full-source assertions whose failure messages stay small. Embedding the entire generated
+     * file in an assertion message allocates enough to disturb the following parse's libclang
+     * PCH save in the same test worker (observed as a one-shot TranslationUnitSaveException
+     * immediately after the first large-message failure), so these assert via contains() with a
+     * descriptive clue. Semantics are identical to shouldContain/shouldNotContain on [src].
+     */
+    fun expectContains(src: String, needle: String, clue: String) {
+        withClue("$clue — expected to find: $needle") { src.contains(needle) shouldBe true }
+    }
+
+    fun expectAbsent(src: String, needle: String, clue: String) {
+        withClue("$clue — expected NOT to find: $needle") { src.contains(needle) shouldBe false }
+    }
 
     // ── Generation helpers (public pipeline, for no-op pins) ──────────────────
 
@@ -1409,6 +1458,11 @@ class ObjCTypedReturnTest : FreeSpec({
             src shouldContain "override fun protoItem(): MemorySegment"
             src shouldNotContain "fun item(): KxProvider"
             src shouldNotContain "fun protoItem(): KxProvider"
+            // Unrelated typed positive control (Task 5 review M1): this assertion makes the
+            // test individually RED-discriminating — it fails whenever typed emission is not
+            // wired, while the whole-group raw assertions above are retained.
+            src shouldContain "fun controlItem(): KxProvider"
+            src shouldNotContain "fun controlItem(): MemorySegment"
         }
 
         "flag-on generation renders the approved KDoc marker only on UNSPECIFIED/INVALID typed returns" {
@@ -1459,6 +1513,253 @@ class ObjCTypedReturnTest : FreeSpec({
             byName.getValue("KxSplitWChild").contents shouldNotContain "fun widened(): KxProvider"
             // The unaffected protocol is typed in its own split file.
             byName.getValue("KxSplitProto").contents shouldContain "fun protoItem(): KxProvider"
+        }
+    }
+
+    // ── Requirement/category emission wiring (Task 6) ────────────────────────
+
+    "requirement and category emission wiring" - {
+        "flag-on generation types requirement returns and keeps requirement setters raw" {
+            val src = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            // Requirement instance methods route through the shared typer.
+            expectContains(src, "fun KxReqHost.requiredProvider(): KxProvider {", "requirement instance method typed NON_NULL")
+            expectContains(src, "fun KxReqHost.nullableProvider(): KxProvider? {", "requirement instance method typed NULLABLE")
+            // Requirement property getters route through the shared typer.
+            expectContains(src, "fun KxReqHost.requiredProperty(): KxProvider {", "requirement property getter typed")
+            expectContains(src, "fun KxReqHost.readwriteProperty(): KxProvider? {", "requirement readwrite getter typed")
+            // Requirement class methods and class property getters route through the typer.
+            expectContains(src, "fun KxReqHost_requiredClassProvider(): KxProvider {", "requirement class method typed")
+            expectContains(src, "fun KxReqHost_requiredClassProperty(): KxProvider {", "requirement class property getter typed")
+            // Requirement setters stay raw even when the getter is typed.
+            expectContains(src, "fun KxReqHost.setReadwriteProperty(value: MemorySegment) {", "requirement setter stays raw")
+            expectAbsent(src, "fun KxReqHost.requiredProvider(): MemorySegment", "no raw twin for requirement method")
+            expectAbsent(src, "fun KxReqHost.requiredProperty(): MemorySegment", "no raw twin for requirement getter")
+            expectAbsent(src, "fun KxReqHost_requiredClassProvider(): MemorySegment", "no raw twin for requirement class method")
+            expectAbsent(src, "setReadwriteProperty(value: KxProvider", "setter parameter never typed")
+        }
+
+        "flag-on generation types category returns and keeps category setters raw" {
+            val src = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            // Category instance methods and implicit property accessors route through the typer.
+            expectContains(src, "fun KxCatHost.categoryProvider(): KxProvider {", "category instance method typed")
+            expectContains(src, "fun KxCatHost.categoryProperty(): KxProvider? {", "category property accessor typed")
+            expectContains(src, "fun KxCatHost.categoryReadwrite(): KxProvider {", "category readwrite getter typed")
+            // Category class methods and class property accessors route through the typer.
+            expectContains(src, "fun KxCatHost_categoryClassProvider(): KxProvider {", "category class method typed")
+            expectContains(src, "fun KxCatHost_categoryClassProperty(): KxProvider? {", "category class property accessor typed")
+            // The category setter keeps its raw parameter type.
+            expectContains(src, "fun KxCatHost.setCategoryReadwrite(categoryReadwrite: MemorySegment): Unit {", "category setter stays raw")
+            expectAbsent(src, "fun KxCatHost.categoryProvider(): MemorySegment", "no raw twin for category method")
+            expectAbsent(src, "fun KxCatHost.categoryProperty(): MemorySegment", "no raw twin for category getter")
+            expectAbsent(src, "fun KxCatHost_categoryClassProvider(): MemorySegment", "no raw twin for category class method")
+            expectAbsent(src, "setCategoryReadwrite(categoryReadwrite: KxProvider", "category setter parameter never typed")
+        }
+
+        "UNSPECIFIED and INVALID markers render in requirement and category emission paths" {
+            val src = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            val unspecifiedMarker =
+                "/** @return Typed return KxProvider? — original Objective-C nullability UNSPECIFIED; native NULL maps to null. */"
+            val invalidMarker =
+                "/** @return Typed return KxProvider? — original Objective-C nullability INVALID; native NULL maps to null. */"
+            // Requirement method path: the marker immediately precedes the extension declaration.
+            expectContains(src, "$unspecifiedMarker\nfun KxReqHost.requiredUnspecified(): KxProvider? {", "UNSPECIFIED marker on requirement path")
+            expectContains(src, "$invalidMarker\nfun KxReqHost.requiredInvalid(): KxProvider? {", "INVALID marker on requirement path")
+            // Category method path: the marker follows the generics KDoc and precedes the declaration.
+            expectContains(src, "$unspecifiedMarker\nfun KxCatHost.categoryUnspecified(): KxProvider? {", "UNSPECIFIED marker on category path")
+            expectContains(src, "$invalidMarker\nfun KxCatHost.categoryInvalid(): KxProvider? {", "INVALID marker on category path")
+        }
+
+        "typed requirement and category reconstructions evaluate the native message exactly once with no ownership calls" {
+            val src = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            fun bodyOf(declaration: String): String {
+                val index = src.indexOf(declaration)
+                // Keep failure messages small when the typed declaration is absent.
+                if (index < 0) return "<declaration not found: $declaration>"
+                return src.substring(index).substringBefore("\n}")
+            }
+
+            val nonnullBody = bodyOf("fun KxReqHost.requiredProvider(): KxProvider {")
+            nonnullBody.split("msgSend").size - 1 shouldBe 1
+            nonnullBody shouldContain
+                "if (value == MemorySegment.NULL) throw IllegalStateException(\"Objective-C return requiredProvider violated nonnull contract for KxProvider\") else value.asKxProvider()"
+            nonnullBody shouldNotContain "retain"
+            nonnullBody shouldNotContain "release"
+            nonnullBody shouldNotContain "autorelease"
+
+            val nullableBody = bodyOf("fun KxReqHost.nullableProvider(): KxProvider? {")
+            nullableBody.split("msgSend").size - 1 shouldBe 1
+            nullableBody shouldContain "if (value == MemorySegment.NULL) null else value.asKxProvider()"
+            nullableBody shouldNotContain "retain"
+            nullableBody shouldNotContain "release"
+            nullableBody shouldNotContain "autorelease"
+
+            val categoryBody = bodyOf("fun KxCatHost.categoryProvider(): KxProvider {")
+            categoryBody.split("msgSend").size - 1 shouldBe 1
+            categoryBody shouldContain "value.asKxProvider()"
+            categoryBody shouldNotContain "retain"
+            categoryBody shouldNotContain "release"
+            categoryBody shouldNotContain "autorelease"
+        }
+
+        "flag-off and typed-flag-without-receiver generation keep requirement and category returns raw" {
+            val flagOff = fileMap(generateAll(requirementCategoryFixture))
+            val typedWithoutReceiver = fileMap(
+                generateAll(requirementCategoryFixture, typed = setOf("KxProvider")),
+            )
+            withClue("typed flag without receiver must be a byte-identical no-op") {
+                (typedWithoutReceiver == flagOff) shouldBe true
+            }
+            val src = flagOff.values.joinToString("\n")
+            expectContains(src, "fun KxReqHost.requiredProvider(): MemorySegment {", "flag-off requirement stays raw")
+            expectContains(src, "fun KxCatHost.categoryProvider(): MemorySegment {", "flag-off category stays raw")
+            expectAbsent(src, "ObjCTypedReturnReceiver", "no carrier when flag off")
+            expectAbsent(src, "asMemorySegment", "no unwrap when flag off")
+        }
+
+        "split flag-on generation types requirement and category slots and emits the carrier once" {
+            val files = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+                splitOutput = true,
+            )
+            val byName = files.associateBy { it.className }
+            // Requirement extensions land in the adopting class slot with typed returns.
+            val reqFile = byName.getValue("KxReqHost").contents
+            expectContains(reqFile, "fun KxReqHost.requiredProvider(): KxProvider {", "split requirement slot typed")
+            expectContains(reqFile, "fun KxReqHost.setReadwriteProperty(value: MemorySegment) {", "split requirement setter raw")
+            // Category extensions land in the extended class slot with typed returns.
+            val catFile = byName.getValue("KxCatHost").contents
+            expectContains(catFile, "fun KxCatHost.categoryProvider(): KxProvider {", "split category slot typed")
+            expectContains(catFile, "fun KxCatHost.setCategoryReadwrite(categoryReadwrite: MemorySegment): Unit {", "split category setter raw")
+            // The protocol slot carries the receiver implementing the carrier and the unwrap.
+            val providerFile = byName.getValue("KxProvider").contents
+            expectContains(providerFile, "ObjCTypedReturnReceiver", "split protocol slot implements carrier")
+            expectContains(providerFile, "fun KxProvider.asMemorySegment(): MemorySegment =", "split protocol slot emits unwrap")
+            // The runtime carrier is emitted exactly once.
+            val runtime = byName.getValue("ObjCRuntime").contents
+            runtime.split("internal interface ObjCTypedReturnReceiver").size - 1 shouldBe 1
+        }
+    }
+
+    // ── Conditional carrier and explicit unwrap (Task 6) ─────────────────────
+
+    "typed return carrier and unwrap emission" - {
+        "active typed support emits the carrier in ObjCRuntime and the unwrap next to the receiver wrapper" {
+            val files = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            )
+            val runtime = files.first { it.className == "ObjCRuntime" }.contents
+            expectContains(runtime, "internal interface ObjCTypedReturnReceiver {", "carrier interface emitted in ObjCRuntime")
+            expectContains(runtime, "val objcTypedReturnPointer: MemorySegment", "carrier exposes the pointer")
+            val src = files.joinToString("\n") { it.contents }
+            // The generated pointer receiver implements the carrier and exposes its existing pointer.
+            expectContains(src,
+                "private class KxProviderPointerReceiver(private val ptr: MemorySegment) : KxProvider, ObjCTypedReturnReceiver {",
+                "pointer receiver implements the carrier")
+            expectContains(src, "override val objcTypedReturnPointer: MemorySegment get() = ptr", "receiver exposes its existing ptr")
+            // The unwrap is emitted next to the existing borrowed wrapper, which is unchanged.
+            expectContains(src, "fun MemorySegment.asKxProvider(): KxProvider = KxProviderPointerReceiver(this)", "borrowed wrapper unchanged")
+            expectContains(src, "fun KxProvider.asMemorySegment(): MemorySegment =", "unwrap extension emitted")
+            expectContains(src, "(this as? ObjCTypedReturnReceiver)?.objcTypedReturnPointer", "unwrap casts through the carrier")
+            expectContains(src, "?: throw IllegalArgumentException(\"Object does not wrap a native KxProvider receiver\")", "unwrap rejects foreign implementations")
+        }
+
+        "receiver-only generation emits no carrier and no unwrap" {
+            val files = generateAll(requirementCategoryFixture, receivers = setOf("KxProvider"))
+            val runtime = files.first { it.className == "ObjCRuntime" }.contents
+            expectAbsent(runtime, "ObjCTypedReturnReceiver", "no carrier for receiver-only generation")
+            val src = files.joinToString("\n") { it.contents }
+            expectAbsent(src, "asMemorySegment", "no unwrap for receiver-only generation")
+            // The existing receiver bytes are unchanged when only the receiver flag is supplied.
+            expectContains(src, "private class KxProviderPointerReceiver(private val ptr: MemorySegment) : KxProvider {", "receiver bytes unchanged")
+        }
+
+        "an unknown typed protocol name is a no-op for carrier and unwrap emission" {
+            val receiverOnly = fileMap(generateAll(requirementCategoryFixture, receivers = setOf("KxProvider")))
+            val unknownTyped = fileMap(
+                generateAll(
+                    requirementCategoryFixture,
+                    receivers = setOf("KxProvider"),
+                    typed = setOf("KxUnknown"),
+                ),
+            )
+            withClue("unknown typed protocol name must be a byte-identical no-op") {
+                (unknownTyped == receiverOnly) shouldBe true
+            }
+        }
+
+        "the unwrap is emitted only for actually active protocols while every receiver implements the carrier" {
+            val files = generateAll(
+                requirementCategoryFixture,
+                receivers = setOf("KxProvider", "KxReqProto"),
+                typed = setOf("KxProvider"),
+            )
+            val src = files.joinToString("\n") { it.contents }
+            expectContains(src, "fun KxProvider.asMemorySegment(): MemorySegment =", "unwrap emitted for the active protocol")
+            expectAbsent(src, "fun KxReqProto.asMemorySegment()", "no unwrap for a receiver-only protocol")
+            // Every generated pointer receiver implements the shared carrier when typed
+            // support is active, so inherited adapters unwrap through any active parent.
+            expectContains(src,
+                "private class KxProviderPointerReceiver(private val ptr: MemorySegment) : KxProvider, ObjCTypedReturnReceiver {",
+                "active protocol receiver implements the carrier")
+            expectContains(src,
+                "private class KxReqProtoPointerReceiver(private val ptr: MemorySegment) : KxReqProto, ObjCTypedReturnReceiver {",
+                "receiver-only protocol receiver also implements the carrier")
+        }
+    }
+
+    "toplevel active typed protocol set" - {
+        "the exact active set is exposed for carrier and unwrap emission" {
+            val driven = driveToplevel(
+                toplevelFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            )
+            driven.toplevel.needsObjCTypedReturnSupport shouldBe true
+            driven.toplevel.activeObjCTypedReturnProtocolNames shouldBe setOf("KxProvider")
+        }
+
+        "flag-off generation leaves the active set empty" {
+            val driven = driveToplevel(toplevelFixture, receivers = emptySet(), typed = emptySet())
+            driven.toplevel.needsObjCTypedReturnSupport shouldBe false
+            driven.toplevel.activeObjCTypedReturnProtocolNames shouldBe emptySet()
+        }
+
+        "receiver-only generation leaves the active set empty" {
+            val driven = driveToplevel(toplevelFixture, receivers = setOf("KxProvider"), typed = emptySet())
+            driven.toplevel.needsObjCTypedReturnSupport shouldBe false
+            driven.toplevel.activeObjCTypedReturnProtocolNames shouldBe emptySet()
+        }
+
+        "an unknown typed name leaves the active set empty" {
+            val driven = driveToplevel(toplevelFixture, receivers = setOf("KxProvider"), typed = setOf("KxUnknown"))
+            driven.toplevel.needsObjCTypedReturnSupport shouldBe false
+            driven.toplevel.activeObjCTypedReturnProtocolNames shouldBe emptySet()
+        }
+
+        "a class-name-colliding protocol is excluded from the active set" {
+            val driven = driveToplevel(collisionFixture, receivers = setOf("KxCollision"), typed = setOf("KxCollision"))
+            driven.toplevel.needsObjCTypedReturnSupport shouldBe false
+            driven.toplevel.activeObjCTypedReturnProtocolNames shouldBe emptySet()
         }
     }
 

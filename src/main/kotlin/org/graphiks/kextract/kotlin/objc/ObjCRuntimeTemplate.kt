@@ -11,8 +11,35 @@ import org.graphiks.kextract.kotlin.models.KotlinSourceFile
  */
 object ObjCRuntimeTemplate {
 
-    fun generate(packageName: String): KotlinSourceFile {
+    /**
+     * Generates the ObjCRuntime.kt helper file.
+     *
+     * [includeTypedReturnSupport] defaults to false, which produces the exact legacy bytes.
+     * When true (at least one typed-return protocol is active), an internal pointer-carrier
+     * interface is emitted so generated pointer receivers can be unwrapped back to their
+     * borrowed native pointer through `P.asMemorySegment()`; foreign implementations that do
+     * not wrap a native receiver are rejected by that unwrap.
+     */
+    fun generate(packageName: String, includeTypedReturnSupport: Boolean = false): KotlinSourceFile {
         val pkg = if (packageName.isNotEmpty()) "package $packageName\n\n" else ""
+        // Conditional carrier. The placeholder sits on its own line at column 0: when empty it
+        // renders as the single blank line the legacy template already had, keeping the default
+        // output byte-identical.
+        val typedReturnSupport = if (includeTypedReturnSupport) {
+            "\n" +
+                "/**\n" +
+                " * Internal carrier implemented by generated Objective-C pointer receivers when\n" +
+                " * typed returns are active. `P.asMemorySegment()` unwraps the borrowed native\n" +
+                " * pointer through this interface; the unwrap does not transfer ownership, and\n" +
+                " * foreign implementations that do not wrap a native receiver are rejected with\n" +
+                " * IllegalArgumentException.\n" +
+                " */\n" +
+                "internal interface ObjCTypedReturnReceiver {\n" +
+                "    val objcTypedReturnPointer: MemorySegment\n" +
+                "}\n"
+        } else {
+            ""
+        }
         val contents = """
 ${pkg}import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -25,7 +52,7 @@ import java.lang.foreign.SymbolLookup
 import java.lang.foreign.UnionLayout
 import java.lang.foreign.ValueLayout
 import java.util.concurrent.ConcurrentHashMap
-
+${typedReturnSupport}
 /**
  * Classifies C POD aggregate returns for the Objective-C entry-point split.
  *

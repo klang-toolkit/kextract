@@ -156,6 +156,15 @@ class KotlinToplevelBuilder(
         private set
 
     /**
+     * The exact active typed-return protocol set (requested ∩ receiver ∩ actually emitted).
+     * Empty whenever typed-return support is inactive. Emission reads this set to emit
+     * per-protocol unwraps only for actually active protocols — never approximated from
+     * requested flags or catalogue membership.
+     */
+    var activeObjCTypedReturnProtocolNames: Set<String> = emptySet()
+        private set
+
+    /**
      * The shared declaration-aware Objective-C return typer owned by this toplevel.
      *
      * Public (not internal) because kextract tests reference kmain types without a
@@ -491,6 +500,7 @@ class KotlinToplevelBuilder(
                         )
                         _typingContextInitialized = true
                         needsObjCTypedReturnSupport = activeTypedProtocolNames.isNotEmpty()
+                        activeObjCTypedReturnProtocolNames = activeTypedProtocolNames
                     }
                 }
                 // Process all members

@@ -11,7 +11,7 @@ import org.graphiks.kextract.kotlin.builders.KotlinObjCClassBuilder.Companion.ko
  */
 class KotlinObjCProtocolRequirementBuilder(
     private val builder: SourceBuilder,
-    @Suppress("unused") private val toplevel: KotlinToplevelBuilder,
+    private val toplevel: KotlinToplevelBuilder,
     private val protocolCatalogue: Map<String, Declaration.ObjCProtocol>,
     private val existingSignatures: MutableSet<String>,
     private val callableNames: KotlinCallableNameAllocator,
@@ -155,7 +155,10 @@ class KotlinObjCProtocolRequirementBuilder(
     ) {
         val selector = method.selector()
         val parameters = method.parameters()
-        val returnLowering = lower(protocolName, selector, method.returnType())
+        // Returns route through the shared typer (implicit property accessor methods included);
+        // every parameter stays on the raw lowering below.
+        val returnLowering = lowerMethodReturn(protocolName, method)
+        val returnSignature = methodReturnSignature(protocolName, method)
         val returnKotlin = returnLowering.kotlinType
         val params = parameters.mapIndexed { index, parameter ->
             val name = KotlinObjCClassBuilder.escapeIdentifier(parameter.name().ifEmpty { "arg$index" })
@@ -169,6 +172,7 @@ class KotlinObjCProtocolRequirementBuilder(
         val returnDeclaration = if (returnKotlin == "Unit") ": Unit" else ": $returnKotlin"
 
         builder.appendLine("/** Required by Objective-C protocol $protocolName. */")
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         builder.appendLine("fun $className.$functionName($params)$returnDeclaration {")
         builder.indent()
         builder.appendLine("val sel = ObjCRuntime.sel(\"$selector\")")
@@ -187,7 +191,8 @@ class KotlinObjCProtocolRequirementBuilder(
     ) {
         val selector = method.selector()
         val parameters = method.parameters()
-        val returnLowering = lower(protocolName, selector, method.returnType())
+        val returnLowering = lowerMethodReturn(protocolName, method)
+        val returnSignature = methodReturnSignature(protocolName, method)
         val returnKotlin = returnLowering.kotlinType
         val params = parameters.mapIndexed { index, parameter ->
             val name = KotlinObjCClassBuilder.escapeIdentifier(parameter.name().ifEmpty { "arg$index" })
@@ -200,6 +205,7 @@ class KotlinObjCProtocolRequirementBuilder(
         val argsExpr = if (args.isEmpty()) "" else ", $args"
         val returnDeclaration = if (returnKotlin == "Unit") ": Unit" else ": $returnKotlin"
         builder.appendLine("/** Required by Objective-C protocol $protocolName. */")
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         builder.appendLine("fun $functionName($params)$returnDeclaration {")
         builder.indent()
         builder.appendLine("val sel = ObjCRuntime.sel(\"$selector\")")
@@ -228,6 +234,11 @@ class KotlinObjCProtocolRequirementBuilder(
         val getterSignature = toplevel.objcMemberSignatureKey(false, getter)
         val setter = property.setterSelector()
         val setterSignature = if (property.isReadOnly()) null else toplevel.objcMemberSignatureKey(false, setter)
+        // This lowering feeds only SETTER parameter types (hidden-extension claim and setter name
+        // allocation), so it deliberately stays on the raw lowering: name allocation keys include
+        // parameter types and must match the raw setter parameter emitted in emitProperty.
+        // No return is reconstructed in this function, so the shared typer has no site here; the
+        // getter side is typed in emitProperty/emitClassProperty via lowerPropertyReturn.
         val lowering = lower(protocolName, getter, property.type())
         val emitGetter = getterSignature !in signatures ||
             (allowHiddenInheritedExtension &&
@@ -267,8 +278,11 @@ class KotlinObjCProtocolRequirementBuilder(
                 callableNames,
                 allowHiddenInheritedExtension = true,
             ) ?: return
-            val lowering = lower(protocolName, getter, property.type())
-            val returnKotlin = lowering.kotlinType
+            // The getter routes through the shared typer; the setter keeps a separate raw
+            // lowering and never reuses the typed getter descriptor.
+            val getterLowering = lowerPropertyReturn(protocolName, property)
+            val returnSignature = propertyReturnSignature(protocolName, property)
+            val returnKotlin = getterLowering.kotlinType
 
             propertyNames.getter?.let { getterName ->
                 builder.appendLine("/**")
@@ -277,18 +291,21 @@ class KotlinObjCProtocolRequirementBuilder(
                     builder.appendLine(" * This getter returns a borrowed (+0) Objective-C reference and does not transfer ownership.")
                 }
                 builder.appendLine(" */")
+                returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
                 builder.appendLine("fun $className.$getterName(): $returnKotlin {")
                 builder.indent()
                 builder.appendLine("val sel = ObjCRuntime.sel(\"$getter\")")
-                val invocation = lowering.invocation("this.ptr", "sel", "")
-                builder.appendLine(if (lowering.isVoid) invocation else "return $invocation")
+                val invocation = getterLowering.invocation("this.ptr", "sel", "")
+                builder.appendLine(if (getterLowering.isVoid) invocation else "return $invocation")
                 builder.unindent()
                 builder.appendLine("}")
             }
             propertyNames.setter?.let { setterName ->
                 val setter = property.setterSelector()
-                val value = lowering.lowerArgument("value")
-                builder.appendLine("fun $className.$setterName(value: $returnKotlin) {")
+                // Setters always stay raw, even when the getter is typed.
+                val rawLowering = lower(protocolName, setter, property.type())
+                val value = rawLowering.lowerArgument("value")
+                builder.appendLine("fun $className.$setterName(value: ${rawLowering.kotlinType}) {")
                 builder.indent()
                 builder.appendLine("val sel = ObjCRuntime.sel(\"$setter\")")
                 builder.appendLine("ObjCRuntime.msgSend(null, this.ptr, sel, $value)")
@@ -333,26 +350,31 @@ class KotlinObjCProtocolRequirementBuilder(
         getterName: String?,
         setterName: String?,
     ) {
-        val lowering = lower(protocolName, property.getterSelector(), property.type())
-        val returnKotlin = lowering.kotlinType
+        // The getter routes through the shared typer; the setter keeps a separate raw lowering.
+        val getterLowering = lowerPropertyReturn(protocolName, property)
+        val returnSignature = propertyReturnSignature(protocolName, property)
+        val returnKotlin = getterLowering.kotlinType
         val getter = property.getterSelector()
 
         if (getterName != null) {
             emitPropertyKDoc(protocolName, property)
+            returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
             builder.appendLine("fun $getterName(): $returnKotlin {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$getter\")")
             builder.appendLine("val cls = ObjCRuntime.getClass(\"$className\")")
-            val invocation = lowering.invocation("cls", "sel", "")
-            builder.appendLine(if (lowering.isVoid) invocation else "return $invocation")
+            val invocation = getterLowering.invocation("cls", "sel", "")
+            builder.appendLine(if (getterLowering.isVoid) invocation else "return $invocation")
             builder.unindent()
             builder.appendLine("}")
         }
 
         if (setterName != null) {
             val setter = property.setterSelector()
-            val value = lowering.lowerArgument("value")
-            builder.appendLine("fun $setterName(value: $returnKotlin) {")
+            // Setters always stay raw, even when the getter is typed.
+            val rawLowering = lower(protocolName, setter, property.type())
+            val value = rawLowering.lowerArgument("value")
+            builder.appendLine("fun $setterName(value: ${rawLowering.kotlinType}) {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$setter\")")
             builder.appendLine("val cls = ObjCRuntime.getClass(\"$className\")")
@@ -381,6 +403,52 @@ class KotlinObjCProtocolRequirementBuilder(
     } catch (cause: Exception) {
         throw IllegalStateException(
             "Unsupported Objective-C protocol member $protocolName selector '$selector'",
+            cause,
+        )
+    }
+
+    /**
+     * Routes a method return (implicit property accessor methods included) through the shared
+     * typer, preserving this builder's contextual error surface. Parameters never use this path.
+     */
+    private fun lowerMethodReturn(protocolName: String, method: Declaration.ObjCMethod): ObjCTypeLowering = try {
+        toplevel.objcReturnTyper.lowerMethod(method)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${method.selector()}'",
+            cause,
+        )
+    }
+
+    /**
+     * Routes a property getter return through the shared typer with the contextual error surface.
+     * Setters never use this path; they stay on raw [lower].
+     */
+    private fun lowerPropertyReturn(protocolName: String, property: Declaration.ObjCProperty): ObjCTypeLowering = try {
+        toplevel.objcReturnTyper.lowerProperty(property)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${property.getterSelector()}'",
+            cause,
+        )
+    }
+
+    /** Shared-typer return signature for a method, with the contextual error surface. */
+    private fun methodReturnSignature(protocolName: String, method: Declaration.ObjCMethod): ObjCReturnSignature = try {
+        toplevel.objcReturnTyper.signature(method)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${method.selector()}'",
+            cause,
+        )
+    }
+
+    /** Shared-typer return signature for a property getter, with the contextual error surface. */
+    private fun propertyReturnSignature(protocolName: String, property: Declaration.ObjCProperty): ObjCReturnSignature = try {
+        toplevel.objcReturnTyper.signature(property)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${property.getterSelector()}'",
             cause,
         )
     }

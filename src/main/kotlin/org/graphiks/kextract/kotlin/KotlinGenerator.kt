@@ -197,7 +197,9 @@ class KotlinGenerator {
         val files = toplevel.getFiles().toMutableList().apply {
             if (toplevel.needsPlatformAvailability) add(PlatformAvailabilityTemplate.generate(targetPackage))
             if (toplevel.needsObjCRuntime) {
-                add(ObjCRuntimeTemplate.generate(targetPackage))
+                // The typed-return carrier is conditional: default false keeps the exact legacy
+                // ObjCRuntime.kt bytes; only an active typed protocol set adds it.
+                add(ObjCRuntimeTemplate.generate(targetPackage, toplevel.needsObjCTypedReturnSupport))
                 add(ObjCSubclassingTemplate.generate(targetPackage))
             }
         }

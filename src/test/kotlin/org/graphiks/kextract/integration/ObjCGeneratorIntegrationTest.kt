@@ -4,6 +4,7 @@ import io.kotest.core.annotation.EnabledIf
 import io.kotest.core.annotation.MacCondition
 import io.kotest.core.spec.style.FreeSpec
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.matchers.collections.shouldHaveAtLeastSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
@@ -19,6 +20,8 @@ import org.graphiks.kextract.pipeline.Logger
 import org.graphiks.kextract.pipeline.Options
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
+import java.io.ByteArrayOutputStream
+import java.io.PrintWriter
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
@@ -276,6 +279,21 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
     /** Returns the ObjCRuntime.kt content if present, else "". */
     fun getRuntime(files: List<KotlinSourceFile>): String =
         files.firstOrNull { it.className == "ObjCRuntime" }?.contents ?: ""
+
+    /**
+     * Full-source assertions whose failure messages stay small. Embedding the entire generated
+     * file in an assertion message allocates enough to disturb the following parse's libclang
+     * PCH save in the same test worker (observed as a one-shot TranslationUnitSaveException
+     * immediately after the first large-message failure), so these assert via contains() with a
+     * descriptive clue. Semantics are identical to shouldContain/shouldNotContain on [src].
+     */
+    fun expectContains(src: String, needle: String, clue: String) {
+        withClue("$clue — expected to find: $needle") { src.contains(needle) shouldBe true }
+    }
+
+    fun expectAbsent(src: String, needle: String, clue: String) {
+        withClue("$clue — expected NOT to find: $needle") { src.contains(needle) shouldBe false }
+    }
 
     // ── @interface (class) ───────────────────────────────────────────────────
 
@@ -4046,6 +4064,9 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
                 @interface KxWidenChild : KxWidenBase
                 - (_Nullable id<KxProvider>)item;
                 @end
+                @interface KxWidenControl
+                - (_Nonnull id<KxProvider>)controlItem;
+                @end
             """.trimIndent(),
             receivers = setOf("KxProvider"),
             typed = setOf("KxProvider"),
@@ -4055,6 +4076,10 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
         src shouldContain "open fun item(): MemorySegment"
         src shouldContain "override fun item(): MemorySegment"
         src shouldNotContain "fun item(): KxProvider"
+        // Unrelated typed positive control (Task 5 review M1): fails whenever typed class
+        // emission is not wired, while the whole-group raw assertions above are retained.
+        src shouldContain "open fun controlItem(): KxProvider"
+        src shouldNotContain "fun controlItem(): MemorySegment"
         compileOnly(
             files,
             """
@@ -4062,9 +4087,10 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
 
                 import java.lang.foreign.MemorySegment
 
-                fun callWidenedHierarchy(base: KxWidenBase, child: KxWidenChild) {
+                fun callWidenedHierarchy(base: KxWidenBase, child: KxWidenChild, control: KxWidenControl) {
                     val fromBase: MemorySegment = base.item()
                     val fromChild: MemorySegment = child.item()
+                    val fromControl: KxProvider = control.controlItem()
                 }
             """.trimIndent(),
         )
@@ -4119,6 +4145,9 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
                 @protocol KxProtoWChild <KxProtoWBase>
                 - (_Nullable id<KxProvider>)protoItem;
                 @end
+                @protocol KxProtoWControl
+                - (_Nonnull id<KxProvider>)controlItem;
+                @end
             """.trimIndent(),
             receivers = setOf("KxProvider"),
             typed = setOf("KxProvider"),
@@ -4128,6 +4157,10 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
         src shouldContain "fun protoItem(): MemorySegment"
         src shouldContain "override fun protoItem(): MemorySegment"
         src shouldNotContain "fun protoItem(): KxProvider"
+        // Unrelated typed positive control (Task 5 review M1): fails whenever typed protocol
+        // emission is not wired, while the whole-group raw assertions above are retained.
+        src shouldContain "fun controlItem(): KxProvider"
+        src shouldNotContain "fun controlItem(): MemorySegment"
         compileOnly(
             files,
             """
@@ -4137,6 +4170,10 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
 
                 class ProtoWidenConsumer : KxProtoWChild {
                     override fun protoItem(): MemorySegment = MemorySegment.NULL
+                }
+
+                fun callProtoWidenControl(control: KxProtoWControl) {
+                    val fromControl: KxProvider = control.controlItem()
                 }
             """.trimIndent(),
         )
@@ -4480,6 +4517,571 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
                     val raw: MemorySegment = host.greeting()
                     val string: String = host.greetingAsString()
                     val provider: KxProvider = host.provider()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    // ── Typed returns: requirements, categories, unwrap, runtime NULL policy (Task 6) ──
+
+    "Typed returns: requirement returns execute typed against native objects with round-trip unwrap" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxRuntimeProto
+                - (_Nonnull id<KxProvider>)requiredProvider;
+                - (_Nullable id<KxProvider>)nullableProvider;
+                @end
+                @interface KxRuntimeHost <KxRuntimeProto>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+        expectContains(src, "fun KxRuntimeHost.requiredProvider(): KxProvider {", "requirement NON_NULL return typed")
+        expectContains(src, "fun KxRuntimeHost.nullableProvider(): KxProvider? {", "requirement NULLABLE return typed")
+
+        compileAndInvokeBoolean(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+                import java.lang.foreign.ValueLayout
+                import java.util.UUID
+
+                fun requirementRoundTrip(): Boolean {
+                    val suffix = UUID.randomUUID().toString().replace('-', '_')
+                    val valueClassName = "KxTypedValue_" + suffix
+                    val valueCls = ObjCSubclassing.allocateClass("NSObject", valueClassName)
+                    ObjCSubclassing.registerClass(valueCls)
+                    val valuePtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(valueClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+
+                    val hostClassName = "KxTypedHost_" + suffix
+                    val hostCls = ObjCSubclassing.allocateClass("NSObject", hostClassName)
+                    check(ObjCSubclassing.addObjectNoArgumentMethod(
+                        hostCls,
+                        "requiredProvider",
+                        ObjCSubclassing.objectNoArgumentCallback { _, _ -> valuePtr },
+                    ))
+                    ObjCSubclassing.registerClass(hostCls)
+                    val hostPtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(hostClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+                    return try {
+                        val host = KxRuntimeHost(hostPtr)
+                        val provider: KxProvider = host.requiredProvider()
+                        // MemorySegment → P → MemorySegment round-trip: the explicit unwrap
+                        // returns the exact original segment (borrowed, no ownership transfer).
+                        provider.asMemorySegment() == valuePtr
+                    } finally {
+                        ObjCRuntime.msgSend(null, hostPtr, ObjCRuntime.sel("release"))
+                        ObjCRuntime.msgSend(null, valuePtr, ObjCRuntime.sel("release"))
+                    }
+                }
+            """.trimIndent(),
+            "requirementRoundTrip",
+        ) shouldBe true
+    }
+
+    "Typed returns: nullable native NULL returns null and declared-nonnull NULL throws the contract error" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxRuntimeProto
+                - (_Nonnull id<KxProvider>)requiredProvider;
+                - (_Nullable id<KxProvider>)nullableProvider;
+                @end
+                @interface KxRuntimeHost <KxRuntimeProto>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+
+        compileAndInvokeBoolean(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+                import java.lang.foreign.ValueLayout
+                import java.util.UUID
+
+                fun nullPolicy(): Boolean {
+                    val suffix = UUID.randomUUID().toString().replace('-', '_')
+                    val hostClassName = "KxNullHost_" + suffix
+                    val hostCls = ObjCSubclassing.allocateClass("NSObject", hostClassName)
+                    check(ObjCSubclassing.addObjectNoArgumentMethod(
+                        hostCls,
+                        "requiredProvider",
+                        ObjCSubclassing.objectNoArgumentCallback { _, _ -> MemorySegment.NULL },
+                    ))
+                    check(ObjCSubclassing.addObjectNoArgumentMethod(
+                        hostCls,
+                        "nullableProvider",
+                        ObjCSubclassing.objectNoArgumentCallback { _, _ -> MemorySegment.NULL },
+                    ))
+                    ObjCSubclassing.registerClass(hostCls)
+                    val hostPtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(hostClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+                    return try {
+                        val host = KxRuntimeHost(hostPtr)
+                        // NULLABLE native NULL maps to null.
+                        val nullableResult: KxProvider? = host.nullableProvider()
+                        // Declared-nonnull native NULL throws the explicit contract error
+                        // carrying the selector and protocol context.
+                        val contractMessage = try {
+                            host.requiredProvider()
+                            null
+                        } catch (e: IllegalStateException) {
+                            e.message
+                        }
+                        nullableResult == null &&
+                            contractMessage == "Objective-C return requiredProvider violated nonnull contract for KxProvider"
+                    } finally {
+                        ObjCRuntime.msgSend(null, hostPtr, ObjCRuntime.sel("release"))
+                    }
+                }
+            """.trimIndent(),
+            "nullPolicy",
+        ) shouldBe true
+    }
+
+    "Typed returns: each generated call evaluates the native message exactly once" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxRuntimeProto
+                - (_Nonnull id<KxProvider>)requiredProvider;
+                @end
+                @interface KxRuntimeHost <KxRuntimeProto>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+
+        compileAndInvokeBoolean(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+                import java.lang.foreign.ValueLayout
+                import java.util.UUID
+                import java.util.concurrent.atomic.AtomicInteger
+
+                fun singleEvaluation(): Boolean {
+                    val suffix = UUID.randomUUID().toString().replace('-', '_')
+                    val valueClassName = "KxEvalValue_" + suffix
+                    val valueCls = ObjCSubclassing.allocateClass("NSObject", valueClassName)
+                    ObjCSubclassing.registerClass(valueCls)
+                    val valuePtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(valueClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+
+                    val evaluations = AtomicInteger(0)
+                    val hostClassName = "KxEvalHost_" + suffix
+                    val hostCls = ObjCSubclassing.allocateClass("NSObject", hostClassName)
+                    check(ObjCSubclassing.addObjectNoArgumentMethod(
+                        hostCls,
+                        "requiredProvider",
+                        ObjCSubclassing.objectNoArgumentCallback { _, _ ->
+                            evaluations.incrementAndGet()
+                            valuePtr
+                        },
+                    ))
+                    ObjCSubclassing.registerClass(hostCls)
+                    val hostPtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(hostClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+                    return try {
+                        val host = KxRuntimeHost(hostPtr)
+                        val provider: KxProvider = host.requiredProvider()
+                        // One generated call must evaluate the native message exactly once:
+                        // the typed reconstruction wraps the single base reconstruction.
+                        provider.asMemorySegment() == valuePtr && evaluations.get() == 1
+                    } finally {
+                        ObjCRuntime.msgSend(null, hostPtr, ObjCRuntime.sel("release"))
+                        ObjCRuntime.msgSend(null, valuePtr, ObjCRuntime.sel("release"))
+                    }
+                }
+            """.trimIndent(),
+            "singleEvaluation",
+        ) shouldBe true
+    }
+
+    "Typed returns: a foreign Kotlin implementation is rejected by the explicit unwrap" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxRuntimeProto
+                - (_Nonnull id<KxProvider>)requiredProvider;
+                @end
+                @interface KxRuntimeHost <KxRuntimeProto>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+        expectContains(src, "fun KxProvider.asMemorySegment(): MemorySegment =", "unwrap extension emitted for the active protocol")
+
+        compileAndInvokeBoolean(
+            files,
+            """
+                package test
+
+                fun foreignUnwrapRejected(): Boolean {
+                    // A foreign Kotlin implementation does not wrap a native receiver.
+                    val foreign = object : KxProvider {
+                        override fun value(): Long = 42L
+                    }
+                    val message = try {
+                        foreign.asMemorySegment()
+                        null
+                    } catch (e: IllegalArgumentException) {
+                        e.message
+                    }
+                    return message == "Object does not wrap a native KxProvider receiver"
+                }
+            """.trimIndent(),
+            "foreignUnwrapRejected",
+        ) shouldBe true
+    }
+
+    "Typed returns: category returns execute typed against native objects" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @interface KxCatRuntimeHost
+                @end
+                @interface KxCatRuntimeHost (KxRuntimeCategory)
+                - (_Nonnull id<KxProvider>)categoryProvider;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+        expectContains(src, "fun KxCatRuntimeHost.categoryProvider(): KxProvider {", "category method return typed")
+
+        compileAndInvokeBoolean(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+                import java.lang.foreign.ValueLayout
+                import java.util.UUID
+
+                fun categoryRoundTrip(): Boolean {
+                    val suffix = UUID.randomUUID().toString().replace('-', '_')
+                    val valueClassName = "KxCatValue_" + suffix
+                    val valueCls = ObjCSubclassing.allocateClass("NSObject", valueClassName)
+                    ObjCSubclassing.registerClass(valueCls)
+                    val valuePtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(valueClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+
+                    val hostClassName = "KxCatHost_" + suffix
+                    val hostCls = ObjCSubclassing.allocateClass("NSObject", hostClassName)
+                    check(ObjCSubclassing.addObjectNoArgumentMethod(
+                        hostCls,
+                        "categoryProvider",
+                        ObjCSubclassing.objectNoArgumentCallback { _, _ -> valuePtr },
+                    ))
+                    ObjCSubclassing.registerClass(hostCls)
+                    val hostPtr = ObjCRuntime.msgSend(
+                        ValueLayout.ADDRESS,
+                        ObjCRuntime.getClass(hostClassName),
+                        ObjCRuntime.sel("new"),
+                    ) as MemorySegment
+                    return try {
+                        val host = KxCatRuntimeHost(hostPtr)
+                        val provider: KxProvider = host.categoryProvider()
+                        provider.asMemorySegment() == valuePtr
+                    } finally {
+                        ObjCRuntime.msgSend(null, hostPtr, ObjCRuntime.sel("release"))
+                        ObjCRuntime.msgSend(null, valuePtr, ObjCRuntime.sel("release"))
+                    }
+                }
+            """.trimIndent(),
+            "categoryRoundTrip",
+        ) shouldBe true
+    }
+
+    "Typed returns: split output types protocol, class, category, and requirement slots and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxSplitReqProto
+                - (_Nonnull id<KxProvider>)requiredProvider;
+                @property (readwrite) _Nullable id<KxProvider> readwriteProperty;
+                @end
+                @interface KxSplitReqHost <KxSplitReqProto>
+                @end
+                @interface KxSplitCatHost
+                @end
+                @interface KxSplitCatHost (KxSplitCategory)
+                - (_Nonnull id<KxProvider>)categoryProvider;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+            splitOutput = true,
+        )
+        val byName = files.associateBy { it.className }
+        // The protocol slot carries the typed interface, the carrier-implementing receiver,
+        // and the explicit unwrap.
+        val providerFile = byName.getValue("KxProvider").contents
+        expectContains(providerFile, "interface KxProvider", "split protocol slot emits the interface")
+        expectContains(providerFile, "ObjCTypedReturnReceiver", "split protocol slot implements the carrier")
+        expectContains(providerFile, "fun KxProvider.asMemorySegment(): MemorySegment =", "split protocol slot emits the unwrap")
+        // The requirement slot (adopting class file) types the requirement returns.
+        val reqFile = byName.getValue("KxSplitReqHost").contents
+        expectContains(reqFile, "fun KxSplitReqHost.requiredProvider(): KxProvider {", "split requirement return typed")
+        expectContains(reqFile, "fun KxSplitReqHost.setReadwriteProperty(value: MemorySegment) {", "split requirement setter raw")
+        // The category slot (extended class file) types the category returns.
+        expectContains(byName.getValue("KxSplitCatHost").contents, "fun KxSplitCatHost.categoryProvider(): KxProvider {", "split category return typed")
+        // The runtime carrier is emitted exactly once across the whole split output.
+        val runtime = byName.getValue("ObjCRuntime").contents
+        runtime.split("internal interface ObjCTypedReturnReceiver").size - 1 shouldBe 1
+
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                fun callSplitRequirementCategory(
+                    host: KxSplitReqHost,
+                    cat: KxSplitCatHost,
+                    segment: MemorySegment,
+                ) {
+                    val required: KxProvider = host.requiredProvider()
+                    val readwrite: KxProvider? = host.readwriteProperty()
+                    val category: KxProvider = cat.categoryProvider()
+                    val unwrapped: MemorySegment = required.asMemorySegment()
+                    val wrapped: KxProvider = segment.asKxProvider()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: append reference generation shares the typed-return Options flag" {
+        val workspace = Files.createTempDirectory("kextract_typed_append_test_")
+        try {
+            val header = workspace.resolve("TypedAppend.h")
+            header.toFile().writeText(
+                """
+                    @protocol KxProvider
+                    - (long)value;
+                    @end
+                    @protocol KxAppendProto
+                    - (_Nonnull id<KxProvider>)appendProvider;
+                    @end
+                    @interface KxAppendHost <KxAppendProto>
+                    @end
+                    void kxAppendProbe(void);
+                """.trimIndent(),
+            )
+            val outputDir = workspace.resolve("output")
+            val errors = ByteArrayOutputStream()
+            val logger = Logger(
+                PrintWriter(ByteArrayOutputStream(), true),
+                PrintWriter(errors, true),
+            )
+            val options = Options(
+                clangArgs = listOf("-x", "objective-c"),
+                outputDir = outputDir.toString(),
+                targetPackage = "test",
+                splitOutput = true,
+                appendFunctions = setOf("kxAppendProbe"),
+                objcProtocolReceivers = setOf("KxProvider"),
+                objcTypedReturnProtocols = setOf("KxProvider"),
+            )
+            // The append reference pass re-parses and re-generates with the same Options;
+            // checkAppendSplitStability fails the run if the two passes disagree, so a
+            // SUCCESS exit with typed output proves the reference pass shares the flag.
+            KextractTool(logger).runGeneration(listOf(header.toString()), options) shouldBe KextractTool.SUCCESS
+
+            val generated = Files.walk(outputDir).use { paths ->
+                paths.filter { Files.isRegularFile(it) && it.toString().endsWith(".kt") }
+                    .sorted()
+                    .map { Files.readString(it) }
+                    .toList()
+            }
+            val all = generated.joinToString("\n")
+            expectContains(all, "fun KxAppendHost.appendProvider(): KxProvider {", "append pass types the requirement return")
+            expectContains(all, "fun KxProvider.asMemorySegment(): MemorySegment =", "append pass emits the unwrap")
+            expectContains(all, "internal interface ObjCTypedReturnReceiver {", "append pass emits the carrier")
+            // The appended C function still lands in its append slot.
+            withClue("appended C function present in the append slot") {
+                generated.any { it.contains("fun kxAppendProbe(") } shouldBe true
+            }
+        } finally {
+            workspace.toFile().deleteRecursively()
+        }
+    }
+
+    "Typed returns: co-parent diamond with a pointer receiver on the common child forces the group raw and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxRxDiamondLeft
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @protocol KxRxDiamondRight
+                - (id)item;
+                @end
+                @protocol KxRxDiamondChild <KxRxDiamondLeft, KxRxDiamondRight>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider", "KxRxDiamondChild"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        // Both co-parent interface declarations are forced raw (Task 5 planner). Only the
+        // non-override interface declarations are counted here; the receiver's override is
+        // asserted separately below.
+        src.split("\n    fun item(): MemorySegment\n").size - 1 shouldBe 2
+        expectAbsent(src, "fun item(): KxProvider", "no typed twin anywhere for the forced-raw diamond")
+        val receiverBody = src
+            .substringAfter("private class KxRxDiamondChildPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxRxDiamondChild")
+        expectContains(receiverBody, "override fun item(): MemorySegment", "receiver replays the forced-raw surface")
+        expectAbsent(receiverBody, "override fun item(): KxProvider", "receiver has no typed twin")
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                class RxDiamondConsumer : KxRxDiamondChild {
+                    override fun item(): MemorySegment = MemorySegment.NULL
+                }
+
+                fun callRxDiamond(segment: MemorySegment) {
+                    val child: KxRxDiamondChild = segment.asKxRxDiamondChild()
+                    val raw: MemorySegment = child.item()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: equal co-parent diamond with a pointer receiver on the common child stays typed and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxRxEqualLeft
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @protocol KxRxEqualRight
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @protocol KxRxEqualChild <KxRxEqualLeft, KxRxEqualRight>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider", "KxRxEqualChild"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        // Both co-parent interface declarations stay typed; only the non-override interface
+        // declarations are counted here, the receiver's override is asserted separately below.
+        src.split("\n    fun item(): KxProvider\n").size - 1 shouldBe 2
+        expectAbsent(src, "fun item(): MemorySegment", "no raw twin anywhere for the equal-typed diamond")
+        val receiverBody = src
+            .substringAfter("private class KxRxEqualChildPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxRxEqualChild")
+        expectContains(receiverBody, "override fun item(): KxProvider", "receiver replays the equal-typed surface")
+        expectAbsent(receiverBody, "override fun item(): MemorySegment", "receiver has no raw twin")
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                class RxEqualConsumer : KxRxEqualChild {
+                    override fun item(): KxProvider = throw UnsupportedOperationException()
+                }
+
+                fun callRxEqual(segment: MemorySegment) {
+                    val child: KxRxEqualChild = segment.asKxRxEqualChild()
+                    val typed: KxProvider = child.item()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: class adoption of a typed requirement compiles across a class hierarchy" {
+        // Task 5 review follow-up: generated classes do not inherit protocol interfaces;
+        // requirements emit as extensions, so adoption across a class hierarchy must stay
+        // compilable when the requirement return is typed.
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxAdoptProto
+                - (_Nonnull id<KxProvider>)adoptedProvider;
+                @end
+                @interface KxAdoptBase <KxAdoptProto>
+                @end
+                @interface KxAdoptChild : KxAdoptBase
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+        expectContains(src, "fun KxAdoptBase.adoptedProvider(): KxProvider {", "adopted requirement return typed")
+        compileOnly(
+            files,
+            """
+                package test
+
+                fun callAdopted(base: KxAdoptBase, child: KxAdoptChild) {
+                    val fromBase: KxProvider = base.adoptedProvider()
+                    val fromChild: KxProvider = child.adoptedProvider()
                 }
             """.trimIndent(),
         )

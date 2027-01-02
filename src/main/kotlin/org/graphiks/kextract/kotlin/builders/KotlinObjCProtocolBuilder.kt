@@ -118,12 +118,21 @@ class KotlinObjCProtocolBuilder(
         // inherited override receives the exact name the parent interface declared.
         val members = transitiveReceiverMembers(decl, callableNames)
         val receiverClassName = "${protocolName}PointerReceiver"
+        // When typed-return support is active, every generated pointer receiver implements the
+        // shared carrier so `P.asMemorySegment()` can unwrap it — including inherited adapters
+        // unwrapped through an active parent protocol. Read dynamically from the toplevel: the
+        // prescan has already installed the final typing context before any protocol emission.
+        val carrierClause = if (toplevel.needsObjCTypedReturnSupport) ", ObjCTypedReturnReceiver" else ""
         builder.appendLine("/**")
         builder.appendLine(" * Generated adapter for a borrowed Objective-C receiver conforming to [$protocolName].")
         builder.appendLine(" * The caller owns the native pointer lifetime and must not retain this adapter past it.")
         builder.appendLine(" */")
-        builder.appendLine("private class $receiverClassName(private val ptr: MemorySegment) : $protocolName {")
+        builder.appendLine("private class $receiverClassName(private val ptr: MemorySegment) : $protocolName$carrierClause {")
         builder.indent()
+        if (toplevel.needsObjCTypedReturnSupport) {
+            builder.appendLine("override val objcTypedReturnPointer: MemorySegment get() = ptr")
+            builder.appendLine()
+        }
 
         val emitted = mutableSetOf<Pair<String, List<String>>>()
         for (member in members) {
@@ -146,6 +155,25 @@ class KotlinObjCProtocolBuilder(
         builder.appendLine("/** Wraps this borrowed native receiver as [$protocolName] without retaining it. */")
         builder.appendLine("fun MemorySegment.as$protocolName(): $protocolName = $receiverClassName(this)")
         builder.appendLine()
+        // Explicit unwrap for actually active protocols only, using the exact active set exposed
+        // by the toplevel prescan — never approximated from requested flags or catalogue
+        // membership. No carrier and no unwrap exist when that set is empty.
+        if (protocolName in toplevel.activeObjCTypedReturnProtocolNames) {
+            val message = with(toplevel) { "Object does not wrap a native $protocolName receiver".asKotlinString() }
+            builder.appendLine("/**")
+            builder.appendLine(" * Unwraps the borrowed native pointer behind this [$protocolName].")
+            builder.appendLine(" * Does not transfer ownership: the caller keeps the native lifetime rules.")
+            builder.appendLine(" * Foreign implementations that do not wrap a native receiver are rejected.")
+            builder.appendLine(" */")
+            builder.appendLine("fun $protocolName.asMemorySegment(): MemorySegment =")
+            builder.indent()
+            builder.appendLine("(this as? ObjCTypedReturnReceiver)?.objcTypedReturnPointer")
+            builder.indent()
+            builder.appendLine("?: throw IllegalArgumentException($message)")
+            builder.unindent()
+            builder.unindent()
+            builder.appendLine()
+        }
     }
 
     /**
@@ -215,11 +243,10 @@ class KotlinObjCProtocolBuilder(
                 if (property.isClassProperty()) continue
                 val getter = property.getterSelector()
                 if (emitted.add(toplevel.objcMemberSignatureKey(false, getter))) {
-                    // Getter-side return metadata routes through the shared typer so this
-                    // replay observes the same final typing decision as interface and
-                    // receiver emission. The value is metadata only: it must never be
-                    // reused as a setter parameter type (the setter below stays raw).
-                    val getterType = lowerPropertyReturn(protocol.name(), property).kotlinType
+                    // Task 5 review N1: the unused getterType local was removed. The getter's
+                    // return typing is enforced at emission (emitPointerReceiverGetter routes
+                    // through the shared typer); name allocation here uses no parameter types,
+                    // and the setter below stays on the raw lowering.
                     val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList())
                     upsert(ReceiverMember(protocol.name(), getter, emptyList(), getterName, null, property, false))
                 }

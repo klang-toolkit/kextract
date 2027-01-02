@@ -4,6 +4,7 @@ import com.github.ajalt.clikt.core.main
 import org.graphiks.kextract.Declaration
 import org.graphiks.kextract.Position
 import org.graphiks.kextract.kotlin.KotlinGenerator
+import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.io.TempDir
@@ -404,5 +405,76 @@ class CommandLineTest {
         }
 
         assertEquals("--objc-typed-return-protocol is not supported with --multiplatform", failure.message)
+    }
+
+    @Test
+    fun `objc typed return protocols are repeatable and both protocols are actually typed end-to-end`() {
+        // --objc only adds the Objective-C clang args on macOS (KextractCommand's own
+        // isMacOSX gate), so this end-to-end ObjC invocation is macOS-only.
+        Assumptions.assumeTrue(
+            System.getProperty("os.name") == "Mac OS X",
+            "Objective-C CLI generation requires macOS",
+        )
+        val header = tempDir.resolve("cli-typed-e2e.h").also {
+            Files.writeString(
+                it,
+                """
+                    @protocol KxProvider
+                    - (long)value;
+                    @end
+                    @protocol KxOther
+                    - (long)other;
+                    @end
+                    @protocol KxConsumer
+                    - (id<KxProvider>)provider;
+                    - (id<KxOther>)other;
+                    @end
+                    @interface KxCliHost <KxConsumer>
+                    @end
+                """.trimIndent(),
+            )
+        }
+        val output = tempDir.resolve("generated-typed-e2e")
+        val logger = Logger(
+            PrintWriter(ByteArrayOutputStream(), true),
+            PrintWriter(ByteArrayOutputStream(), true),
+        )
+
+        // Both repeated flags must take effect: this completes the CLI repeatability proof
+        // deferred from Task 3 now that typed emission actually exists.
+        KextractCommand(logger).main(
+            listOf(
+                "--objc",
+                "--target-package", "test",
+                "--objc-protocol-receiver", "KxProvider",
+                "--objc-protocol-receiver", "KxOther",
+                "--objc-typed-return-protocol", "KxProvider",
+                "--objc-typed-return-protocol", "KxOther",
+                "--output", output.toString(),
+                header.toString(),
+            ),
+        )
+
+        val generated = Files.walk(output).use { paths ->
+            paths.filter { Files.isRegularFile(it) && it.toString().endsWith(".kt") }
+                .sorted()
+                .map { Files.readString(it) }
+                .toList()
+        }
+        assertTrue(generated.isNotEmpty(), "expected generated output for the ObjC probe header")
+        val all = generated.joinToString("\n")
+        // Small failure messages: embedding the whole generated output in an assertion message
+        // disturbs the following parse's libclang PCH save in the same worker (one-shot
+        // TranslationUnitSaveException flake), so assert via contains() with a clue.
+        // Both direct protocol returns are typed (unannotated id<P> maps to P?).
+        assertTrue(all.contains("fun provider(): KxProvider?"), "KxProvider return typed via repeated flag")
+        assertTrue(all.contains("fun other(): KxOther?"), "KxOther return typed via repeated flag")
+        // The requirement extensions on the adopting class are typed as well.
+        assertTrue(all.contains("fun KxCliHost.provider(): KxProvider?"), "KxCliHost requirement extension typed")
+        assertTrue(all.contains("fun KxCliHost.other(): KxOther?"), "KxCliHost other requirement extension typed")
+        // The conditional carrier and both per-protocol explicit unwraps are emitted.
+        assertTrue(all.contains("internal interface ObjCTypedReturnReceiver {"), "conditional carrier emitted")
+        assertTrue(all.contains("fun KxProvider.asMemorySegment(): MemorySegment ="), "KxProvider unwrap emitted")
+        assertTrue(all.contains("fun KxOther.asMemorySegment(): MemorySegment ="), "KxOther unwrap emitted")
     }
 }

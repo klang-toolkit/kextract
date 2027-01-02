@@ -211,7 +211,10 @@ class KotlinObjCCategoryBuilder(
     private fun emitInstanceMethod(extClass: String, method: Declaration.ObjCMethod, functionName: String) {
         val selector  = method.selector()
         val params    = method.parameters()
-        val returnLowering = typeLowerer.lower(method.returnType())
+        // Returns route through the shared typer (implicit property accessor methods included);
+        // every parameter stays on the raw typeLowerer below.
+        val returnLowering = toplevel.objcReturnTyper.lowerMethod(method)
+        val returnSignature = toplevel.objcReturnTyper.signature(method)
         val retKotlin = returnLowering.kotlinType
         val retSpelling = method.returnTypeSpelling()
 
@@ -234,6 +237,8 @@ class KotlinObjCCategoryBuilder(
         if (retSpelling.contains('<')) {
             builder.appendLine("/** @return $retSpelling */")
         }
+        // Approved marker for typed returns whose original nullability is UNSPECIFIED/INVALID.
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         toplevel.emitPlatformAvailability(builder, method)
         builder.appendLine("fun $extClass.$functionName($paramList)$retDecl {")
         builder.indent()
@@ -255,7 +260,8 @@ class KotlinObjCCategoryBuilder(
     private fun emitClassMethod(extClass: String, method: Declaration.ObjCMethod, functionName: String) {
         val selector  = method.selector()
         val params    = method.parameters()
-        val returnLowering = typeLowerer.lower(method.returnType())
+        val returnLowering = toplevel.objcReturnTyper.lowerMethod(method)
+        val returnSignature = toplevel.objcReturnTyper.signature(method)
         val retKotlin = returnLowering.kotlinType
 
         val paramList = params.mapIndexed { i, p ->
@@ -272,6 +278,7 @@ class KotlinObjCCategoryBuilder(
         val argsExpr = if (argsList.isEmpty()) "" else ", $argsList"
 
         builder.appendLine("// Class method: +[$extClass $selector]")
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         toplevel.emitPlatformAvailability(builder, method)
         builder.appendLine("fun $functionName($paramList)$retDecl {")
         builder.indent()
@@ -291,8 +298,11 @@ class KotlinObjCCategoryBuilder(
         setterName: String?,
     ) {
         val propName  = prop.name()
-        val lowering = typeLowerer.lower(prop.type())
-        val retKotlin = lowering.kotlinType
+        // The getter routes through the shared typer; the setter keeps a separate raw lowering
+        // and never reuses the typed getter descriptor.
+        val getterLowering = toplevel.objcReturnTyper.lowerProperty(prop)
+        val returnSignature = toplevel.objcReturnTyper.signature(prop)
+        val retKotlin = getterLowering.kotlinType
         val getter    = prop.getterSelector()
         val propTypeSpelling = prop.typeSpelling()
 
@@ -303,20 +313,23 @@ class KotlinObjCCategoryBuilder(
             if (propTypeSpelling.contains('<')) {
                 builder.appendLine("/** @return $propTypeSpelling */")
             }
+            returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("fun $extClass.$getterName(): $retKotlin {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$getter\")")
-            val invocation = lowering.invocation("this.ptr", "sel", "")
-            builder.appendLine(if (lowering.isVoid) invocation else "return $invocation")
+            val invocation = getterLowering.invocation("this.ptr", "sel", "")
+            builder.appendLine(if (getterLowering.isVoid) invocation else "return $invocation")
             builder.unindent()
             builder.appendLine("}")
         }
 
         if (setterName != null) {
             val setter    = prop.setterSelector()
-            val paramType = lowering.kotlinType
-            val valueExpr = lowering.lowerArgument("value")
+            // Setters always stay raw, even when the getter is typed.
+            val rawLowering = typeLowerer.lower(prop.type())
+            val paramType = rawLowering.kotlinType
+            val valueExpr = rawLowering.lowerArgument("value")
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("fun $extClass.$setterName(value: $paramType) {")
             builder.indent()
@@ -334,28 +347,33 @@ class KotlinObjCCategoryBuilder(
         getterName: String?,
         setterName: String?,
     ) {
-        val lowering = typeLowerer.lower(prop.type())
-        val returnKotlin = lowering.kotlinType
+        // The getter routes through the shared typer; the setter keeps a separate raw lowering.
+        val getterLowering = toplevel.objcReturnTyper.lowerProperty(prop)
+        val returnSignature = toplevel.objcReturnTyper.signature(prop)
+        val returnKotlin = getterLowering.kotlinType
         val getter = prop.getterSelector()
 
         if (getterName != null) {
             builder.appendLine("// @property (class) ${prop.name()}")
+            returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("fun $getterName(): $returnKotlin {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$getter\")")
             builder.appendLine("val cls = ObjCRuntime.getClass(\"$extClass\")")
-            val invocation = lowering.invocation("cls", "sel", "")
-            builder.appendLine(if (lowering.isVoid) invocation else "return $invocation")
+            val invocation = getterLowering.invocation("cls", "sel", "")
+            builder.appendLine(if (getterLowering.isVoid) invocation else "return $invocation")
             builder.unindent()
             builder.appendLine("}")
         }
 
         if (setterName != null) {
             val setter = prop.setterSelector()
-            val value = lowering.lowerArgument("value")
+            // Setters always stay raw, even when the getter is typed.
+            val rawLowering = typeLowerer.lower(prop.type())
+            val value = rawLowering.lowerArgument("value")
             toplevel.emitPlatformAvailability(builder, prop)
-            builder.appendLine("fun $setterName(value: $returnKotlin) {")
+            builder.appendLine("fun $setterName(value: ${rawLowering.kotlinType}) {")
             builder.indent()
             builder.appendLine("val sel = ObjCRuntime.sel(\"$setter\")")
             builder.appendLine("val cls = ObjCRuntime.getClass(\"$extClass\")")
