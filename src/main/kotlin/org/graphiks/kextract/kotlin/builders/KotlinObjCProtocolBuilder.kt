@@ -26,7 +26,7 @@ import org.graphiks.kextract.kotlin.builders.KotlinObjCClassBuilder.Companion.ko
  */
 class KotlinObjCProtocolBuilder(
     private val builder: SourceBuilder,
-    @Suppress("unused") private val toplevel: KotlinToplevelBuilder,
+    private val toplevel: KotlinToplevelBuilder,
     /** Set of class names that are generated in this run — used to filter out protocol
      *  parents that are actually classes (e.g. NSAccessibilityElement). */
     private val generatedClassNames: Set<String> = emptySet(),
@@ -40,7 +40,8 @@ class KotlinObjCProtocolBuilder(
     private data class InheritedCallable(
         val selector: String,
         val parameterTypes: List<String>,
-        val returnType: String,
+        /** The shared typer signature so override checks never compare recomputed strings. */
+        val returnSignature: ObjCReturnSignature,
     )
 
     fun visitProtocol(decl: Declaration.ObjCProtocol) {
@@ -214,7 +215,11 @@ class KotlinObjCProtocolBuilder(
                 if (property.isClassProperty()) continue
                 val getter = property.getterSelector()
                 if (emitted.add(toplevel.objcMemberSignatureKey(false, getter))) {
-                    val getterType = lower(protocol.name(), getter, property.type()).kotlinType
+                    // Getter-side return metadata routes through the shared typer so this
+                    // replay observes the same final typing decision as interface and
+                    // receiver emission. The value is metadata only: it must never be
+                    // reused as a setter parameter type (the setter below stays raw).
+                    val getterType = lowerPropertyReturn(protocol.name(), property).kotlinType
                     val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList())
                     upsert(ReceiverMember(protocol.name(), getter, emptyList(), getterName, null, property, false))
                 }
@@ -244,7 +249,10 @@ class KotlinObjCProtocolBuilder(
     ) {
         val selector = method.selector()
         val parameters = method.parameters()
-        val returnLowering = lower(protocolName, selector, method.returnType())
+        // The receiver override return routes through the same typer as the interface
+        // descriptor, so the two can never drift apart (no raw MemorySegment twin).
+        val returnLowering = lowerMethodReturn(protocolName, method)
+        val returnSignature = methodReturnSignature(protocolName, method)
         val parameterList = parameters.mapIndexed { index, parameter ->
             val name = KotlinObjCClassBuilder.escapeIdentifier(parameter.name().ifEmpty { "arg$index" })
             "$name: ${lower(protocolName, selector, parameter.type()).kotlinType}"
@@ -256,6 +264,7 @@ class KotlinObjCProtocolBuilder(
         val argumentsExpression = if (arguments.isEmpty()) "" else ", $arguments"
         val returnDeclaration = ": ${returnLowering.kotlinType}"
 
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         toplevel.emitPlatformAvailability(builder, method)
         builder.appendLine("override fun $functionName($parameterList)$returnDeclaration {")
         builder.indent()
@@ -273,7 +282,10 @@ class KotlinObjCProtocolBuilder(
         getterName: String,
     ) {
         val getterSelector = property.getterSelector()
-        val propertyLowering = lower(protocolName, getterSelector, property.type())
+        // Same typer as the interface descriptor; the setter below stays raw.
+        val propertyLowering = lowerPropertyReturn(protocolName, property)
+        val returnSignature = propertyReturnSignature(protocolName, property)
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         toplevel.emitPlatformAvailability(builder, property)
         builder.appendLine("override fun $getterName(): ${propertyLowering.kotlinType} {")
         builder.indent()
@@ -340,7 +352,7 @@ class KotlinObjCProtocolBuilder(
                     InheritedCallable(
                         method.selector(),
                         parameterTypes,
-                        lower(protocol.name(), method.selector(), method.returnType()).kotlinType,
+                        methodReturnSignature(protocol.name(), method),
                     ),
                 )
             }
@@ -352,7 +364,7 @@ class KotlinObjCProtocolBuilder(
                 if (emitted.add(getterSignature)) {
                     callableNames.allocate(getter, kotlinName(getter), emptyList())
                     inheritedCallables.add(
-                        InheritedCallable(getter, emptyList(), lower(protocol.name(), getter, property.type()).kotlinType),
+                        InheritedCallable(getter, emptyList(), propertyReturnSignature(protocol.name(), property)),
                     )
                 }
 
@@ -360,16 +372,18 @@ class KotlinObjCProtocolBuilder(
                     val setter = property.setterSelector()
                     val setterSignature = toplevel.objcMemberSignatureKey(false, setter)
                     if (emitted.add(setterSignature)) {
+                        // Setter reservation stays on the raw property-type lowering.
+                        val rawSetterType = lower(protocol.name(), setter, property.type()).kotlinType
                         callableNames.allocate(
                             setter,
                             kotlinName(setter.removeSuffix(":")),
-                            listOf(lower(protocol.name(), setter, property.type()).kotlinType),
+                            listOf(rawSetterType),
                         )
                         inheritedCallables.add(
                             InheritedCallable(
                                 setter,
-                                listOf(lower(protocol.name(), setter, property.type()).kotlinType),
-                                "Unit",
+                                listOf(rawSetterType),
+                                ObjCReturnSignature("Unit", null, null),
                             ),
                         )
                     }
@@ -402,7 +416,10 @@ class KotlinObjCProtocolBuilder(
     ) {
         val selector = method.selector()
         val params   = method.parameters()
-        val retKotlin = lower(protocolName, selector, method.returnType()).kotlinType
+        // Returns route through the shared typer (implicit property accessor methods
+        // included); every parameter stays on the raw lowering below.
+        val retKotlin = lowerMethodReturn(protocolName, method).kotlinType
+        val returnSignature = methodReturnSignature(protocolName, method)
         val retSpelling = method.returnTypeSpelling()
 
         val paramList = params.mapIndexed { i, p ->
@@ -416,13 +433,9 @@ class KotlinObjCProtocolBuilder(
             kotlinName(selector),
             parameterTypes,
         )
-        val overrideModifier = if (
-            InheritedCallable(selector, parameterTypes, retKotlin) in inheritedCallables
-        ) {
-            "override "
-        } else {
-            ""
-        }
+        val overrideModifier = inheritedOverrideModifier(
+            inheritedCallables, selector, parameterTypes, returnSignature,
+        )
 
         // Always emit explicit return type, even for Unit: Kotlin infers Nothing from
         // "throw UnsupportedOperationException(...)" when the : Unit is omitted.
@@ -433,6 +446,8 @@ class KotlinObjCProtocolBuilder(
         if (retSpelling.contains('<')) {
             builder.appendLine("/** @return $retSpelling */")
         }
+        // Approved marker for typed returns whose original nullability is UNSPECIFIED/INVALID.
+        returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
         toplevel.emitPlatformAvailability(builder, method)
         if (method.isOptional()) {
             // Default implementation: throw UnsupportedOperationException
@@ -457,7 +472,9 @@ class KotlinObjCProtocolBuilder(
         inheritedCallables: Set<InheritedCallable>,
     ) {
         val propName  = prop.name()
-        val retKotlin = lower(protocolName, prop.getterSelector(), prop.type()).kotlinType
+        // The getter routes through the shared typer; the setter stays on the raw lowering.
+        val retKotlin = lowerPropertyReturn(protocolName, prop).kotlinType
+        val returnSignature = propertyReturnSignature(protocolName, prop)
         val getter    = prop.getterSelector()
         val propTypeSpelling = prop.typeSpelling()
 
@@ -470,29 +487,27 @@ class KotlinObjCProtocolBuilder(
         // Standalone protocol interfaces model instance-property accessors as abstract Kotlin
         // overloads. Class-property accessors are exposed by concrete wrapper functions.
         if (emitGetter) {
+            returnSignature.nullabilityMarkerKDoc()?.let { builder.appendLine(it) }
             val getterName = callableNames.allocate(getter, kotlinName(getter), emptyList())
-            val getterModifier = if (InheritedCallable(getter, emptyList(), retKotlin) in inheritedCallables) {
-                "override "
-            } else {
-                ""
-            }
+            val getterModifier = inheritedOverrideModifier(
+                inheritedCallables, getter, emptyList(), returnSignature,
+            )
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("${getterModifier}fun $getterName(): $retKotlin")
         }
 
         if (emitSetter) {
             val setter    = prop.setterSelector()
+            // Setters always stay raw, even when the getter is typed.
             val paramType = lower(protocolName, setter, prop.type()).kotlinType
             val setterName = callableNames.allocate(
                 setter,
                 kotlinName(setter.removeSuffix(":")),
                 listOf(paramType),
             )
-            val setterModifier = if (InheritedCallable(setter, listOf(paramType), "Unit") in inheritedCallables) {
-                "override "
-            } else {
-                ""
-            }
+            val setterModifier = inheritedOverrideModifier(
+                inheritedCallables, setter, listOf(paramType), ObjCReturnSignature("Unit", null, null),
+            )
             toplevel.emitPlatformAvailability(builder, prop)
             builder.appendLine("${setterModifier}fun $setterName(value: $paramType)")
         }
@@ -507,5 +522,72 @@ class KotlinObjCProtocolBuilder(
             "Unsupported Objective-C protocol member $protocolName selector '$selector'",
             cause,
         )
+    }
+
+    /**
+     * Routes a method return (implicit property accessor methods included) through the
+     * shared typer, preserving this builder's contextual error surface.
+     */
+    private fun lowerMethodReturn(protocolName: String, method: Declaration.ObjCMethod): ObjCTypeLowering = try {
+        toplevel.objcReturnTyper.lowerMethod(method)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${method.selector()}'",
+            cause,
+        )
+    }
+
+    /**
+     * Routes a property getter return through the shared typer, preserving this builder's
+     * contextual error surface. Setters never use this path; they stay on raw [lower].
+     */
+    private fun lowerPropertyReturn(protocolName: String, property: Declaration.ObjCProperty): ObjCTypeLowering = try {
+        toplevel.objcReturnTyper.lowerProperty(property)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${property.getterSelector()}'",
+            cause,
+        )
+    }
+
+    /** Shared-typer return signature for a method, with the contextual error surface. */
+    private fun methodReturnSignature(protocolName: String, method: Declaration.ObjCMethod): ObjCReturnSignature = try {
+        toplevel.objcReturnTyper.signature(method)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${method.selector()}'",
+            cause,
+        )
+    }
+
+    /** Shared-typer return signature for a property getter, with the contextual error surface. */
+    private fun propertyReturnSignature(protocolName: String, property: Declaration.ObjCProperty): ObjCReturnSignature = try {
+        toplevel.objcReturnTyper.signature(property)
+    } catch (cause: Exception) {
+        throw IllegalStateException(
+            "Unsupported Objective-C protocol member $protocolName selector '${property.getterSelector()}'",
+            cause,
+        )
+    }
+
+    /**
+     * Computes the `override` modifier from the shared signatures: an inherited callable
+     * overrides when its signature is compatible with the child declaration's signature per
+     * [ObjCReturnTyper.isOverrideCompatible] (legal typed narrowing included).
+     */
+    private fun inheritedOverrideModifier(
+        inheritedCallables: Set<InheritedCallable>,
+        selector: String,
+        parameterTypes: List<String>,
+        returnSignature: ObjCReturnSignature,
+    ): String = if (inheritedCallables.any { inherited ->
+            inherited.selector == selector &&
+                inherited.parameterTypes == parameterTypes &&
+                toplevel.objcReturnTyper.isOverrideCompatible(inherited.returnSignature, returnSignature)
+        }
+    ) {
+        "override "
+    } else {
+        ""
     }
 }

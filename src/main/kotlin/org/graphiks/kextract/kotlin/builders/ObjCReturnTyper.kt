@@ -69,7 +69,24 @@ data class ObjCReturnSignature(
     val kotlinType: String,
     val typedProtocol: String?,
     val nullability: Declaration.ObjCNullability?,
-)
+) {
+    /**
+     * Renders the approved KDoc marker for a typed return whose original nullability is
+     * UNSPECIFIED or INVALID, or null for every other signature (raw decisions and
+     * NON_NULL/NULLABLE typed returns carry no marker). Wording chosen in Task 5 and shared
+     * by every emission path:
+     * `/** @return Typed return <kotlinType> — original Objective-C nullability <VALUE>; native NULL maps to null. */`
+     */
+    fun nullabilityMarkerKDoc(): String? {
+        if (typedProtocol == null) return null
+        val value = when (nullability) {
+            Declaration.ObjCNullability.UNSPECIFIED -> "UNSPECIFIED"
+            Declaration.ObjCNullability.INVALID -> "INVALID"
+            else -> return null
+        }
+        return "/** @return Typed return $kotlinType — original Objective-C nullability $value; native NULL maps to null. */"
+    }
+}
 
 /**
  * Declaration-aware Objective-C return typer. Owns the single decision sequence for
@@ -133,6 +150,14 @@ class ObjCReturnTyper(
         emptyList(),
         property.isClassProperty(),
     )
+
+    /**
+     * The exact emitted protocol set owned by the typing context. The planner's co-parent
+     * walk uses this set — computed by the TOPLEVEL prescan as the protocol catalogue minus
+     * generated class names — to find common actually-emitted descendants, instead of
+     * approximating emitability from spellings or catalogue membership alone.
+     */
+    internal fun emittedProtocolNames(): Set<String> = context.emittedProtocolNames
 
     private data class Decision(val lowering: ObjCTypeLowering, val signature: ObjCReturnSignature)
 
@@ -201,12 +226,16 @@ class ObjCReturnTyper(
 }
 
 /**
- * Hierarchy fallback planner. Before emission, walks class superclass edges and protocol
- * parent edges; for each same-selector/same-raw-parameter redeclaration it compares the
- * candidate signatures from the provisional typer. Incompatible pairs connect their nodes,
- * and the entire connected component is marked in [forcedRawMembers], so a final context
- * containing that set makes every member of a conflicting group lower raw. Legal narrowing
- * (child NON_NULL over a nullable parent) stays typed.
+ * Hierarchy fallback planner. Before emission, walks class superclass edges, protocol
+ * parent edges, and co-parent protocol edges (protocols sharing a common actually-emitted
+ * descendant); for each same-selector/same-raw-parameter redeclaration it compares the
+ * candidate signatures from the provisional typer. **All** redeclaration edges — directional
+ * ancestor/descendant edges and symmetric co-parent edges — are unioned into union-find
+ * components, and any incompatible edge forces the entire connected component into
+ * [forcedRawMembers], so a final context containing that set makes every member of a
+ * conflicting group lower raw. Legal narrowing (child NON_NULL over a nullable parent)
+ * stays typed on directional edges; co-parent (sibling) edges have no narrowing direction
+ * and require the exact same effective return type.
  */
 class ObjCReturnTypingPlanner(
     private val classHierarchy: Map<String, String?>,
@@ -215,7 +244,17 @@ class ObjCReturnTypingPlanner(
 ) {
     private data class MemberNode(val key: ObjCMemberKey, val signature: ObjCReturnSignature)
 
-    private data class Edge(val ancestor: MemberNode, val descendant: MemberNode)
+    private data class Edge(
+        val ancestor: MemberNode,
+        val descendant: MemberNode,
+        /**
+         * Directional edges are ancestor→descendant redeclarations judged with
+         * [ObjCReturnTyper.isOverrideCompatible] (legal narrowing allowed). Co-parent edges
+         * are symmetric sibling redeclarations judged by exact effective return type
+         * equality, because neither sibling overrides the other.
+         */
+        val directional: Boolean = true,
+    )
 
     fun forcedRawMembers(provisionalTyper: ObjCReturnTyper): Set<ObjCMemberKey> {
         val classMembers = classCatalogue.mapValues { (_, cls) ->
@@ -252,6 +291,46 @@ class ObjCReturnTypingPlanner(
             }
         }
 
+        // Co-parent protocol edges (Task 5 diamond extension). Two parent protocols that
+        // share a common actually-emitted descendant protocol surface the same inherited
+        // Kotlin member in that descendant's interface (and in any pointer receiver
+        // replaying it), so conflicting co-parent redeclarations must join the same
+        // union-find component and force the whole connected group raw before emission.
+        // Emitability comes from the provisional typer's own context — the exact emitted
+        // protocol set computed by the TOPLEVEL prescan — never from spelling or catalogue
+        // membership approximations. Pairs already related by ancestry are skipped: their
+        // redeclaration is governed by the directional parent edges above.
+        val emittedProtocols = provisionalTyper.emittedProtocolNames()
+        val ancestorCache = mutableMapOf<String, Set<String>>()
+        fun ancestorsOf(protocolName: String): Set<String> = ancestorCache.getOrPut(protocolName) {
+            val visited = mutableSetOf<String>()
+            val queue = ArrayDeque(protocolCatalogue[protocolName]?.protocols().orEmpty())
+            while (queue.isNotEmpty()) {
+                val parentName = queue.removeFirst()
+                if (!visited.add(parentName)) continue
+                queue.addAll(protocolCatalogue[parentName]?.protocols().orEmpty())
+            }
+            visited
+        }
+        for (descendantName in emittedProtocols) {
+            if (descendantName !in protocolMembers) continue
+            val coParents = ancestorsOf(descendantName)
+                .filter { it in emittedProtocols && it in protocolMembers }
+                .sorted()
+            for (firstIndex in coParents.indices) {
+                for (secondIndex in firstIndex + 1 until coParents.size) {
+                    val first = coParents[firstIndex]
+                    val second = coParents[secondIndex]
+                    if (first in ancestorsOf(second) || second in ancestorsOf(first)) continue
+                    connectCoParents(
+                        protocolMembers.getValue(first),
+                        protocolMembers.getValue(second),
+                        edges,
+                    )
+                }
+            }
+        }
+
         if (edges.isEmpty()) return emptySet()
 
         // Union-find over redeclaration edges; a component is forced raw when any of its
@@ -270,7 +349,12 @@ class ObjCReturnTypingPlanner(
         }
         val forcedRoots = mutableSetOf<ObjCMemberKey>()
         for (edge in edges) {
-            if (!provisionalTyper.isOverrideCompatible(edge.ancestor.signature, edge.descendant.signature)) {
+            val compatible = if (edge.directional) {
+                provisionalTyper.isOverrideCompatible(edge.ancestor.signature, edge.descendant.signature)
+            } else {
+                coParentCompatible(edge.ancestor.signature, edge.descendant.signature)
+            }
+            if (!compatible) {
                 forcedRoots.add(find(edge.ancestor.key))
             }
         }
@@ -329,4 +413,36 @@ class ObjCReturnTypingPlanner(
             }
         }
     }
+
+    /**
+     * Connects every same-selector/same-raw-parameter pair between two co-parent protocols'
+     * members into symmetric (non-directional) redeclaration edges. All matching pairs are
+     * connected, so property declarations and their implicit accessor methods share fate.
+     */
+    private fun connectCoParents(
+        firstNodes: List<MemberNode>,
+        secondNodes: List<MemberNode>,
+        edges: MutableList<Edge>,
+    ) {
+        val secondBySignature = secondNodes.groupBy {
+            Triple(it.key.selector, it.key.parameterTypes, it.key.isClassMember)
+        }
+        for (first in firstNodes) {
+            val signature = Triple(first.key.selector, first.key.parameterTypes, first.key.isClassMember)
+            secondBySignature[signature].orEmpty().forEach { second ->
+                edges.add(Edge(first, second, directional = false))
+            }
+        }
+    }
+
+    /**
+     * Symmetric co-parent compatibility: two sibling protocols sharing an emitted
+     * descendant must expose the exact same effective Kotlin return type (and the same
+     * typed protocol), because neither overrides the other and no directional
+     * parent/child narrowing applies between siblings. Any difference — including a
+     * nullability difference or a typed/raw mismatch — is conservatively incompatible and
+     * forces the whole connected component raw.
+     */
+    private fun coParentCompatible(first: ObjCReturnSignature, second: ObjCReturnSignature): Boolean =
+        first.kotlinType == second.kotlinType && first.typedProtocol == second.typedProtocol
 }

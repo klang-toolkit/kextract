@@ -61,6 +61,39 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
     fun generate(objcSource: String, pkg: String = "test"): String =
         generateAll(objcSource, pkg).joinToString("\n") { it.contents }
 
+    /**
+     * Parse inline ObjC source and run the full generator pipeline with the typed-return
+     * and protocol-receiver options (Task 5 compile coverage).
+     */
+    fun generateAllTyped(
+        objcSource: String,
+        receivers: Set<String> = emptySet(),
+        typed: Set<String> = emptySet(),
+        splitOutput: Boolean = false,
+        pkg: String = "test",
+    ): List<KotlinSourceFile> {
+        val tmp = Files.createTempFile("kextract_objc_typed_test_", ".h")
+        return try {
+            tmp.toFile().writeText(objcSource)
+            val headerName = tmp.fileName.toString()
+            val parsed = KextractTool.parse(
+                listOf(tmp.toString()),
+                "-x", "objective-c"
+            )
+            val mangled = NameMangler(headerName).scan(parsed)
+            KotlinGenerator().generate(
+                mangled,
+                headerName,
+                pkg,
+                splitOutput = splitOutput,
+                objcProtocolReceivers = receivers,
+                objcTypedReturnProtocols = typed,
+            )
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
+
     fun macosSdkPath(): String {
         val process = ProcessBuilder("xcrun", "--sdk", "macosx", "--show-sdk-path")
             .redirectErrorStream(true)
@@ -3964,5 +3997,491 @@ class ObjCGeneratorIntegrationTest : FreeSpec({
             val runtime = getRuntime(files)
             runtime shouldContain "if (utf8Ptr == MemorySegment.NULL) return"
         }
+    }
+
+    // ── Typed returns: class/protocol emission and replay (Task 5) ────────────
+
+    "Typed returns: legal class narrowing emits a covariant override and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @interface KxTypedBase
+                - (_Nullable id<KxProvider>)item;
+                @end
+                @interface KxTypedChild : KxTypedBase
+                - (_Nonnull id<KxProvider>)item;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src shouldContain "open fun item(): KxProvider?"
+        src shouldContain "override fun item(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                fun callTypedHierarchy(base: KxTypedBase, child: KxTypedChild) {
+                    val fromBase: KxProvider? = base.item()
+                    val fromChild: KxProvider = child.item()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: invalid class widening forces the connected group raw and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @interface KxWidenBase
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @interface KxWidenChild : KxWidenBase
+                - (_Nullable id<KxProvider>)item;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src shouldContain "open fun item(): MemorySegment"
+        src shouldContain "override fun item(): MemorySegment"
+        src shouldNotContain "fun item(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                fun callWidenedHierarchy(base: KxWidenBase, child: KxWidenChild) {
+                    val fromBase: MemorySegment = base.item()
+                    val fromChild: MemorySegment = child.item()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: legal protocol narrowing emits override and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxProtoBase
+                - (_Nullable id<KxProvider>)protoItem;
+                @end
+                @protocol KxProtoChild <KxProtoBase>
+                - (_Nonnull id<KxProvider>)protoItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src shouldContain "fun protoItem(): KxProvider?"
+        src shouldContain "override fun protoItem(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                class ProtoNarrowConsumer : KxProtoChild {
+                    override fun protoItem(): KxProvider = throw UnsupportedOperationException()
+                }
+
+                fun callTypedProtocols(base: KxProtoBase, child: KxProtoChild) {
+                    val fromBase: KxProvider? = base.protoItem()
+                    val fromChild: KxProvider = child.protoItem()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: invalid protocol widening forces the group raw and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxProtoWBase
+                - (_Nonnull id<KxProvider>)protoItem;
+                @end
+                @protocol KxProtoWChild <KxProtoWBase>
+                - (_Nullable id<KxProvider>)protoItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src shouldContain "fun protoItem(): MemorySegment"
+        src shouldContain "override fun protoItem(): MemorySegment"
+        src shouldNotContain "fun protoItem(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                class ProtoWidenConsumer : KxProtoWChild {
+                    override fun protoItem(): MemorySegment = MemorySegment.NULL
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: co-parent diamond forces the whole connected group raw and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxDiamondLeft
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @protocol KxDiamondRight
+                - (id)item;
+                @end
+                @protocol KxDiamondChild <KxDiamondLeft, KxDiamondRight>
+                @end
+                @protocol KxDiamondTyped
+                - (_Nonnull id<KxProvider>)typedItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        // Both co-parent declarations are forced raw; the unrelated typed selector stays typed.
+        src.split("fun item(): MemorySegment").size - 1 shouldBe 2
+        src shouldNotContain "fun item(): KxProvider"
+        src shouldContain "fun typedItem(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                class DiamondConsumer : KxDiamondChild {
+                    override fun item(): MemorySegment = MemorySegment.NULL
+                }
+
+                fun callDiamond(child: KxDiamondChild, typed: KxDiamondTyped) {
+                    val raw: MemorySegment = child.item()
+                    val typedValue: KxProvider = typed.typedItem()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: equal co-parent declarations remain typed and compile" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxEqualLeft
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @protocol KxEqualRight
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @protocol KxEqualChild <KxEqualLeft, KxEqualRight>
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src.split("fun item(): KxProvider").size - 1 shouldBe 2
+        src shouldNotContain "fun item(): MemorySegment"
+        compileOnly(
+            files,
+            """
+                package test
+
+                class EqualDiamondConsumer : KxEqualChild {
+                    override fun item(): KxProvider = throw UnsupportedOperationException()
+                }
+
+                fun callEqualDiamond(child: KxEqualChild) {
+                    val value: KxProvider = child.item()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: pointer receiver overrides exactly match the typed interface descriptors" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxReceiverHost
+                - (_Nullable id<KxProvider>)item;
+                - (_Nonnull id<KxProvider>)requiredItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider", "KxReceiverHost"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        val interfaceBody = src
+            .substringAfter("interface KxReceiverHost")
+            .substringBefore("private class KxReceiverHostPointerReceiver")
+        interfaceBody shouldContain "fun item(): KxProvider?"
+        interfaceBody shouldContain "fun requiredItem(): KxProvider"
+
+        val receiverBody = src
+            .substringAfter("private class KxReceiverHostPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxReceiverHost")
+        // The receiver override descriptors are exactly the interface descriptors: no raw
+        // MemorySegment twin may remain for a typed selector.
+        receiverBody shouldContain "override fun item(): KxProvider?"
+        receiverBody shouldContain "override fun requiredItem(): KxProvider"
+        receiverBody shouldNotContain "override fun item(): MemorySegment"
+        receiverBody shouldNotContain "override fun requiredItem(): MemorySegment"
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                fun callTypedReceiver(segment: MemorySegment) {
+                    val host: KxReceiverHost = segment.asKxReceiverHost()
+                    val nullable: KxProvider? = host.item()
+                    val nonnull: KxProvider = host.requiredItem()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: receiver replays inherited typed members without raw twins" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxInheritBase
+                - (_Nullable id<KxProvider>)inheritedItem;
+                @end
+                @protocol KxInheritChild <KxInheritBase>
+                - (_Nonnull id<KxProvider>)ownItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider", "KxInheritChild"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        val receiverBody = src
+            .substringAfter("private class KxInheritChildPointerReceiver")
+            .substringBefore("fun MemorySegment.asKxInheritChild")
+        receiverBody shouldContain "override fun inheritedItem(): KxProvider?"
+        receiverBody shouldContain "override fun ownItem(): KxProvider"
+        receiverBody shouldNotContain "override fun inheritedItem(): MemorySegment"
+        receiverBody shouldNotContain "override fun ownItem(): MemorySegment"
+        compileOnly(
+            files,
+            """
+                package test
+
+                class InheritConsumer : KxInheritChild {
+                    override fun inheritedItem(): KxProvider? = null
+                    override fun ownItem(): KxProvider = throw UnsupportedOperationException()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: implicit property accessors agree with their properties and compile" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @protocol KxAccessorProtocol
+                @property (readonly) _Nonnull id<KxProvider> provider;
+                @end
+                @interface KxAccessorHost
+                @property (readonly) _Nullable id<KxProvider> provider;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        // The protocol emits the implicit getter accessor through the method path; the class
+        // emits the property through the property path. Both must report the same typed
+        // return for the same declaration metadata.
+        src shouldContain "fun provider(): KxProvider"
+        src shouldContain "open fun provider(): KxProvider?"
+        src shouldNotContain "fun provider(): MemorySegment"
+        compileOnly(
+            files,
+            """
+                package test
+
+                class AccessorConsumer : KxAccessorProtocol {
+                    override fun provider(): KxProvider = throw UnsupportedOperationException()
+                }
+
+                fun callAccessors(contract: KxAccessorProtocol, host: KxAccessorHost) {
+                    val fromProtocol: KxProvider = contract.provider()
+                    val fromHost: KxProvider? = host.provider()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: UNSPECIFIED and INVALID returns render the approved KDoc marker" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @interface KxMarkerHost
+                - (_Null_unspecified id<KxProvider>)unspecifiedItem;
+                - (id<KxProvider>)invalidItem;
+                - (_Nonnull id<KxProvider>)nonnullItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src shouldContain
+            "/** @return Typed return KxProvider? — original Objective-C nullability UNSPECIFIED; native NULL maps to null. */"
+        src shouldContain
+            "/** @return Typed return KxProvider? — original Objective-C nullability INVALID; native NULL maps to null. */"
+        // NON_NULL is typed without the marker.
+        src shouldContain "open fun nonnullItem(): KxProvider"
+        src.split("original Objective-C nullability").size - 1 shouldBe 2
+        compileOnly(
+            files,
+            """
+                package test
+
+                fun callMarkerHost(host: KxMarkerHost) {
+                    val unspecified: KxProvider? = host.unspecifiedItem()
+                    val invalid: KxProvider? = host.invalidItem()
+                    val nonnull: KxProvider = host.nonnullItem()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: split output observes one final typing context and compiles" {
+        val files = generateAllTyped(
+            """
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @interface KxSplitBase
+                - (_Nullable id<KxProvider>)item;
+                @end
+                @interface KxSplitChild : KxSplitBase
+                - (_Nonnull id<KxProvider>)item;
+                @end
+                @interface KxSplitWBase
+                - (_Nonnull id<KxProvider>)widened;
+                @end
+                @interface KxSplitWChild : KxSplitWBase
+                - (_Nullable id<KxProvider>)widened;
+                @end
+                @protocol KxSplitProto
+                - (_Nonnull id<KxProvider>)protoItem;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+            splitOutput = true,
+        )
+        val byName = files.associateBy { it.className }
+
+        byName.getValue("KxSplitBase").contents shouldContain "open fun item(): KxProvider?"
+        byName.getValue("KxSplitChild").contents shouldContain "override fun item(): KxProvider"
+        byName.getValue("KxSplitWBase").contents shouldContain "open fun widened(): MemorySegment"
+        byName.getValue("KxSplitWChild").contents shouldContain "override fun widened(): MemorySegment"
+        byName.getValue("KxSplitWBase").contents shouldNotContain "fun widened(): KxProvider"
+        byName.getValue("KxSplitWChild").contents shouldNotContain "fun widened(): KxProvider"
+        byName.getValue("KxSplitProto").contents shouldContain "fun protoItem(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                fun callSplitTyped(
+                    base: KxSplitBase,
+                    child: KxSplitChild,
+                    widenBase: KxSplitWBase,
+                    widenChild: KxSplitWChild,
+                    proto: KxSplitProto,
+                ) {
+                    val a: KxProvider? = base.item()
+                    val b: KxProvider = child.item()
+                    val c: MemorySegment = widenBase.widened()
+                    val d: MemorySegment = widenChild.widened()
+                    val e: KxProvider = proto.protoItem()
+                }
+            """.trimIndent(),
+        )
+    }
+
+    "Typed returns: NSString conveniences are preserved flag-on" {
+        val files = generateAllTyped(
+            """
+                ${kNSStringStub}
+                @protocol KxProvider
+                - (long)value;
+                @end
+                @interface KxNSStringTypedHost
+                - (NSString *)greeting;
+                - (_Nonnull id<KxProvider>)provider;
+                @end
+            """.trimIndent(),
+            receivers = setOf("KxProvider"),
+            typed = setOf("KxProvider"),
+        )
+        val src = files.joinToString("\n") { it.contents }
+
+        src shouldContain "fun greeting(): MemorySegment"
+        src shouldContain "fun greetingAsString(): String = ObjCRuntime.toJavaString(greeting())"
+        src shouldContain "open fun provider(): KxProvider"
+        compileOnly(
+            files,
+            """
+                package test
+
+                import java.lang.foreign.MemorySegment
+
+                fun callNSStringTyped(host: KxNSStringTypedHost) {
+                    val raw: MemorySegment = host.greeting()
+                    val string: String = host.greetingAsString()
+                    val provider: KxProvider = host.provider()
+                }
+            """.trimIndent(),
+        )
     }
 })

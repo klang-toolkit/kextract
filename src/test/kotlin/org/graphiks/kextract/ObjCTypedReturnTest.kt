@@ -192,6 +192,168 @@ class ObjCTypedReturnTest : FreeSpec({
         @end
     """.trimIndent()
 
+    // ── Task 5 fixtures: emission wiring, replay, and co-parent diamonds ──────
+
+    /** Co-parent diamond: incompatible typed/raw returns, common child does not redeclare. */
+    val coParentDiamondFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxDiamondLeft
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @protocol KxDiamondRight
+        - (id)item;
+        @end
+        @protocol KxDiamondChild <KxDiamondLeft, KxDiamondRight>
+        @end
+    """.trimIndent()
+
+    /** Co-parent diamond with equal compatible declarations: must remain typed. */
+    val coParentEqualFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxEqualLeft
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @protocol KxEqualRight
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @protocol KxEqualChild <KxEqualLeft, KxEqualRight>
+        @end
+    """.trimIndent()
+
+    /** Sibling nullability conflict: conservative whole-group raw fallback. */
+    val coParentSiblingNullabilityFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxSiblingNullable
+        - (_Nullable id<KxProvider>)item;
+        @end
+        @protocol KxSiblingNonnull
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @protocol KxSiblingChild <KxSiblingNullable, KxSiblingNonnull>
+        @end
+    """.trimIndent()
+
+    /** Linear protocol chain with legal narrowing: not a co-parent conflict. */
+    val coParentLinearNarrowingFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxLinearBase
+        - (_Nullable id<KxProvider>)item;
+        @end
+        @protocol KxLinearMid <KxLinearBase>
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @protocol KxLinearLeaf <KxLinearMid>
+        @end
+    """.trimIndent()
+
+    /** Implicit property accessors on a protocol and a class. */
+    val implicitAccessorFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @protocol KxAccessorProtocol
+        @property (readonly) _Nonnull id<KxProvider> provider;
+        @end
+        @interface KxAccessorHost
+        @property (readonly) _Nullable id<KxProvider> provider;
+        @end
+    """.trimIndent()
+
+    /** Class + protocol legal narrowing for generated-source signature assertions. */
+    val typedGenerationFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @interface KxGenBase
+        - (_Nullable id<KxProvider>)item;
+        @end
+        @interface KxGenChild : KxGenBase
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @protocol KxGenProtoBase
+        - (_Nullable id<KxProvider>)protoItem;
+        @end
+        @protocol KxGenProtoChild <KxGenProtoBase>
+        - (_Nonnull id<KxProvider>)protoItem;
+        @end
+    """.trimIndent()
+
+    /** Class invalid widening: the whole connected group must be forced raw. */
+    val wideningGenerationFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @interface KxGenWBase
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @interface KxGenWChild : KxGenWBase
+        - (_Nullable id<KxProvider>)item;
+        @end
+        @protocol KxGenPWBase
+        - (_Nonnull id<KxProvider>)protoItem;
+        @end
+        @protocol KxGenPWChild <KxGenPWBase>
+        - (_Nullable id<KxProvider>)protoItem;
+        @end
+    """.trimIndent()
+
+    /** UNSPECIFIED/INVALID/NON_NULL returns for the KDoc marker assertions. */
+    val markerGenerationFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @interface KxMarkerHost
+        - (_Null_unspecified id<KxProvider>)unspecifiedItem;
+        - (id<KxProvider>)invalidItem;
+        - (_Nonnull id<KxProvider>)nonnullItem;
+        @end
+    """.trimIndent()
+
+    /** NSString convenience regression under the typed-return flag. */
+    val nsStringTypedFixture = """
+        @interface NSObject
+        @end
+        @interface NSString : NSObject
+        @end
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @interface KxNSStringTypedHost
+        - (NSString *)greeting;
+        - (_Nonnull id<KxProvider>)provider;
+        @end
+    """.trimIndent()
+
+    /** Split-output final-context consistency fixture. */
+    val splitGenerationFixture = """
+        @protocol KxProvider
+        - (long)value;
+        @end
+        @interface KxSplitBase
+        - (_Nullable id<KxProvider>)item;
+        @end
+        @interface KxSplitChild : KxSplitBase
+        - (_Nonnull id<KxProvider>)item;
+        @end
+        @interface KxSplitWBase
+        - (_Nonnull id<KxProvider>)widened;
+        @end
+        @interface KxSplitWChild : KxSplitWBase
+        - (_Nullable id<KxProvider>)widened;
+        @end
+        @protocol KxSplitProto
+        - (_Nonnull id<KxProvider>)protoItem;
+        @end
+    """.trimIndent()
+
     // ── Parse helpers (real libclang, cached per fixture) ─────────────────────
 
     val modelCache = mutableMapOf<String, Declaration.Scoped>()
@@ -270,6 +432,32 @@ class ObjCTypedReturnTest : FreeSpec({
         forcedRawMembers = forcedRawMembers,
     )
 
+    /**
+     * Mirrors the real TOPLEVEL prescan for a parsed fixture: emitted = every catalogued
+     * protocol minus generated class names; receivers/active intersect the supplied options.
+     * Task 5 planner tests need the full emitted set because the co-parent walk is driven by
+     * actually emitted descendants.
+     */
+    fun prescanContextFor(
+        parsed: Declaration.Scoped,
+        receiverProtocols: Set<String> = setOf("KxProvider"),
+        typedProtocols: Set<String> = setOf("KxProvider"),
+        generatedClassNames: Set<String> = emptySet(),
+        forcedRawMembers: Set<ObjCMemberKey> = emptySet(),
+    ): ObjCReturnTypingContext {
+        val catalogueProtocols = parsed.members()
+            .filterIsInstance<Declaration.ObjCProtocol>()
+            .map { it.name() }
+            .toSet()
+        return contextFor(
+            catalogueProtocols = catalogueProtocols,
+            generatedClassNames = generatedClassNames,
+            receiverProtocols = receiverProtocols,
+            typedProtocols = typedProtocols,
+            forcedRawMembers = forcedRawMembers,
+        )
+    }
+
     fun typerFor(
         context: ObjCReturnTypingContext,
         toplevel: KotlinToplevelBuilder = newToplevel(),
@@ -283,6 +471,7 @@ class ObjCTypedReturnTest : FreeSpec({
         objcSource: String,
         receivers: Set<String> = emptySet(),
         typed: Set<String> = emptySet(),
+        splitOutput: Boolean = false,
     ): List<KotlinSourceFile> {
         // Fixed header name so the generated file map keys are stable across calls.
         val dir = Files.createTempDirectory("kextract_typed_return_gen_")
@@ -295,6 +484,7 @@ class ObjCTypedReturnTest : FreeSpec({
                 mangled,
                 "TypedReturns.h",
                 "test",
+                splitOutput = splitOutput,
                 objcProtocolReceivers = receivers,
                 objcTypedReturnProtocols = typed,
             )
@@ -954,6 +1144,24 @@ class ObjCTypedReturnTest : FreeSpec({
             driven.toplevel.objcReturnTyper.lowerMethod(baseItem).kotlinType shouldBe "KxProvider?"
             driven.toplevel.objcReturnTyper.lowerMethod(childItem).kotlinType shouldBe "KxProvider"
         }
+
+        "prescan forces a co-parent diamond group raw before any member emission" {
+            val driven = driveToplevel(coParentDiamondFixture, setOf("KxProvider"), setOf("KxProvider"))
+            val leftItem = methodOf(protocol(driven.parsed, "KxDiamondLeft").methods(), "item")
+            val rightItem = methodOf(protocol(driven.parsed, "KxDiamondRight").methods(), "item")
+            // Without the Task 5 co-parent planner extension the left declaration stays
+            // typed here and the generated child interface would not compile.
+            driven.toplevel.objcReturnTyper.lowerMethod(leftItem).kotlinType shouldBe "MemorySegment"
+            driven.toplevel.objcReturnTyper.lowerMethod(rightItem).kotlinType shouldBe "MemorySegment"
+        }
+
+        "prescan keeps equal co-parent declarations typed" {
+            val driven = driveToplevel(coParentEqualFixture, setOf("KxProvider"), setOf("KxProvider"))
+            val leftItem = methodOf(protocol(driven.parsed, "KxEqualLeft").methods(), "item")
+            val rightItem = methodOf(protocol(driven.parsed, "KxEqualRight").methods(), "item")
+            driven.toplevel.objcReturnTyper.lowerMethod(leftItem).kotlinType shouldBe "KxProvider"
+            driven.toplevel.objcReturnTyper.lowerMethod(rightItem).kotlinType shouldBe "KxProvider"
+        }
     }
 
     // ── Generation no-op pins (public pipeline) ──────────────────────────────
@@ -1028,4 +1236,230 @@ class ObjCTypedReturnTest : FreeSpec({
             } shouldBe true
         }
     }
+
+    // ── Co-parent planner extension (Task 5) ─────────────────────────────────
+
+    "co-parent planner extension" - {
+        "incompatible typed/raw co-parents sharing an emitted child force the whole group raw" {
+            val parsed = model("coParentDiamond", coParentDiamondFixture)
+            val (hierarchy, classes, protocols) = catalogues(parsed)
+            val provisionalContext = prescanContextFor(parsed)
+            val provisionalTyper = typerFor(provisionalContext)
+            val leftItem = methodOf(protocols.getValue("KxDiamondLeft").methods(), "item")
+            val rightItem = methodOf(protocols.getValue("KxDiamondRight").methods(), "item")
+            // Provisional candidates: typed KxProvider vs raw MemorySegment.
+            provisionalTyper.lowerMethod(leftItem).kotlinType shouldBe "KxProvider"
+            provisionalTyper.lowerMethod(rightItem).kotlinType shouldBe "MemorySegment"
+            val forced = ObjCReturnTypingPlanner(hierarchy, classes, protocols)
+                .forcedRawMembers(provisionalTyper)
+            // The common emitted child KxDiamondChild does not redeclare item, so only the
+            // co-parent edge can connect the two declarations; the conflict forces both raw.
+            forced.size shouldBe 2
+            listOf(leftItem, rightItem).forEach { member ->
+                forced.any { it.declaration === member } shouldBe true
+            }
+            val finalTyper = typerFor(provisionalContext.copy(forcedRawMembers = forced))
+            listOf(leftItem, rightItem).forEach { member ->
+                finalTyper.lowerMethod(member).kotlinType shouldBe "MemorySegment"
+                finalTyper.signature(member).typedProtocol shouldBe null
+            }
+        }
+
+        "equal compatible co-parent declarations stay typed with an empty forced set" {
+            val parsed = model("coParentEqual", coParentEqualFixture)
+            val (hierarchy, classes, protocols) = catalogues(parsed)
+            val provisionalContext = prescanContextFor(parsed)
+            val provisionalTyper = typerFor(provisionalContext)
+            val forced = ObjCReturnTypingPlanner(hierarchy, classes, protocols)
+                .forcedRawMembers(provisionalTyper)
+            forced shouldBe emptySet()
+            val finalTyper = typerFor(provisionalContext.copy(forcedRawMembers = forced))
+            finalTyper.lowerMethod(methodOf(protocols.getValue("KxEqualLeft").methods(), "item"))
+                .kotlinType shouldBe "KxProvider"
+            finalTyper.lowerMethod(methodOf(protocols.getValue("KxEqualRight").methods(), "item"))
+                .kotlinType shouldBe "KxProvider"
+        }
+
+        "sibling nullability conflicts conservatively force the whole group raw" {
+            // No directional parent/child narrowing may be assumed between siblings: a
+            // nullable and a nonnull co-parent declaration of the same selector clash in the
+            // shared child interface, so the conservative behavior forces both raw.
+            val parsed = model("coParentSiblingNullability", coParentSiblingNullabilityFixture)
+            val (hierarchy, classes, protocols) = catalogues(parsed)
+            val provisionalContext = prescanContextFor(parsed)
+            val provisionalTyper = typerFor(provisionalContext)
+            val nullableItem = methodOf(protocols.getValue("KxSiblingNullable").methods(), "item")
+            val nonnullItem = methodOf(protocols.getValue("KxSiblingNonnull").methods(), "item")
+            provisionalTyper.lowerMethod(nullableItem).kotlinType shouldBe "KxProvider?"
+            provisionalTyper.lowerMethod(nonnullItem).kotlinType shouldBe "KxProvider"
+            val forced = ObjCReturnTypingPlanner(hierarchy, classes, protocols)
+                .forcedRawMembers(provisionalTyper)
+            forced.size shouldBe 2
+            listOf(nullableItem, nonnullItem).forEach { member ->
+                forced.any { it.declaration === member } shouldBe true
+            }
+            val finalTyper = typerFor(provisionalContext.copy(forcedRawMembers = forced))
+            listOf(nullableItem, nonnullItem).forEach { member ->
+                finalTyper.lowerMethod(member).kotlinType shouldBe "MemorySegment"
+            }
+        }
+
+        "linear protocol narrowing chains are not co-parent conflicts" {
+            // KxLinearMid legally narrows KxLinearBase; KxLinearLeaf inherits without
+            // redeclaring. The comparable ancestor pair must not be connected as co-parents.
+            val parsed = model("coParentLinearNarrowing", coParentLinearNarrowingFixture)
+            val (hierarchy, classes, protocols) = catalogues(parsed)
+            val provisionalContext = prescanContextFor(parsed)
+            val provisionalTyper = typerFor(provisionalContext)
+            val forced = ObjCReturnTypingPlanner(hierarchy, classes, protocols)
+                .forcedRawMembers(provisionalTyper)
+            forced shouldBe emptySet()
+            val finalTyper = typerFor(provisionalContext.copy(forcedRawMembers = forced))
+            finalTyper.lowerMethod(methodOf(protocols.getValue("KxLinearBase").methods(), "item"))
+                .kotlinType shouldBe "KxProvider?"
+            finalTyper.lowerMethod(methodOf(protocols.getValue("KxLinearMid").methods(), "item"))
+                .kotlinType shouldBe "KxProvider"
+        }
+
+        "co-parents without a common emitted descendant are not connected" {
+            // Same diamond shape, but the common child collides with a generated class name
+            // and is therefore not emitted: no shared Kotlin interface surface, no forcing.
+            val parsed = model("coParentDiamond", coParentDiamondFixture)
+            val (hierarchy, classes, protocols) = catalogues(parsed)
+            val provisionalContext = prescanContextFor(
+                parsed,
+                generatedClassNames = setOf("KxDiamondChild"),
+            )
+            val provisionalTyper = typerFor(provisionalContext)
+            val forced = ObjCReturnTypingPlanner(hierarchy, classes, protocols)
+                .forcedRawMembers(provisionalTyper)
+            forced shouldBe emptySet()
+            val finalTyper = typerFor(provisionalContext.copy(forcedRawMembers = forced))
+            finalTyper.lowerMethod(methodOf(protocols.getValue("KxDiamondLeft").methods(), "item"))
+                .kotlinType shouldBe "KxProvider"
+        }
+    }
+
+    // ── Implicit property accessors (Task 5) ─────────────────────────────────
+
+    "implicit property accessors" - {
+        val parsed = model("implicitAccessor", implicitAccessorFixture)
+        val accessorProtocol = protocol(parsed, "KxAccessorProtocol")
+        val providerProperty = propertyOf(accessorProtocol.properties(), "provider")
+        val hostClass = objcClass(parsed, "KxAccessorHost")
+        val hostProperty = propertyOf(hostClass.properties(), "provider")
+        val typer = typerFor(activeProviderContext())
+
+        "libclang exposes implicit accessor methods with property-identical metadata" {
+            // Probed model shape: a property yields an implicit getter ObjCMethod in
+            // methods() whose nullability and protocol-qualified metadata equal the property.
+            val implicitGetter = accessorProtocol.methods()
+                .single { it.selector() == providerProperty.getterSelector() }
+            implicitGetter.returnNullability() shouldBe providerProperty.typeNullability()
+            implicitGetter.returnProtocolQualifiedType() shouldBe providerProperty.typeProtocolQualifiedType()
+            val hostImplicitGetter = hostClass.methods()
+                .single { it.selector() == hostProperty.getterSelector() }
+            hostImplicitGetter.returnNullability() shouldBe hostProperty.typeNullability()
+            hostImplicitGetter.returnProtocolQualifiedType() shouldBe hostProperty.typeProtocolQualifiedType()
+        }
+
+        "protocol implicit getter method and property produce the same typed decision" {
+            val implicitGetter = accessorProtocol.methods()
+                .single { it.selector() == providerProperty.getterSelector() }
+            typer.lowerMethod(implicitGetter).kotlinType shouldBe "KxProvider"
+            typer.lowerMethod(implicitGetter).kotlinType shouldBe typer.lowerProperty(providerProperty).kotlinType
+            typer.signature(implicitGetter) shouldBe typer.signature(providerProperty)
+        }
+
+        "class implicit getter method and property produce the same typed decision" {
+            val implicitGetter = hostClass.methods()
+                .single { it.selector() == hostProperty.getterSelector() }
+            typer.lowerMethod(implicitGetter).kotlinType shouldBe "KxProvider?"
+            typer.lowerMethod(implicitGetter).kotlinType shouldBe typer.lowerProperty(hostProperty).kotlinType
+            typer.signature(implicitGetter) shouldBe typer.signature(hostProperty)
+        }
+    }
+
+    // ── Generated-source signature wiring (Task 5) ───────────────────────────
+
+    "generation signature wiring" - {
+        "flag-on generation emits typed class returns with a covariant override for legal narrowing" {
+            val src = generateAll(
+                typedGenerationFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            src shouldContain "open fun item(): KxProvider?"
+            src shouldContain "override fun item(): KxProvider"
+            src shouldContain "fun protoItem(): KxProvider?"
+            src shouldContain "override fun protoItem(): KxProvider"
+            // The typed reconstruction wraps the single raw message send.
+            src shouldContain "value.asKxProvider()"
+        }
+
+        "flag-on generation forces invalid widening groups raw in class and protocol output" {
+            val src = generateAll(
+                wideningGenerationFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            src shouldContain "open fun item(): MemorySegment"
+            src shouldContain "override fun item(): MemorySegment"
+            src shouldContain "fun protoItem(): MemorySegment"
+            src shouldContain "override fun protoItem(): MemorySegment"
+            src shouldNotContain "fun item(): KxProvider"
+            src shouldNotContain "fun protoItem(): KxProvider"
+        }
+
+        "flag-on generation renders the approved KDoc marker only on UNSPECIFIED/INVALID typed returns" {
+            val src = generateAll(
+                markerGenerationFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            src shouldContain
+                "/** @return Typed return KxProvider? — original Objective-C nullability UNSPECIFIED; native NULL maps to null. */"
+            src shouldContain
+                "/** @return Typed return KxProvider? — original Objective-C nullability INVALID; native NULL maps to null. */"
+            // The NON_NULL return is typed but must not carry the marker.
+            src shouldContain "open fun nonnullItem(): KxProvider"
+            src.split("original Objective-C nullability").size - 1 shouldBe 2
+        }
+
+        "flag-on generation keeps NSString AsString conveniences on the raw NSString return" {
+            val src = generateAll(
+                nsStringTypedFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+            ).joinToString("\n") { it.contents }
+            // Detection stays on the original raw NSString type; the typed flag must not
+            // remove the existing convenience surface.
+            src shouldContain "fun greeting(): MemorySegment"
+            src shouldContain "fun greetingAsString(): String = ObjCRuntime.toJavaString(greeting())"
+            // The id<KxProvider> return on the same class is typed.
+            src shouldContain "open fun provider(): KxProvider"
+        }
+
+        "split flag-on generation observes one final typing context in every per-declaration file" {
+            val files = generateAll(
+                splitGenerationFixture,
+                receivers = setOf("KxProvider"),
+                typed = setOf("KxProvider"),
+                splitOutput = true,
+            )
+            val byName = files.associateBy { it.className }
+            // Legal narrowing stays typed in both split class files.
+            byName.getValue("KxSplitBase").contents shouldContain "open fun item(): KxProvider?"
+            byName.getValue("KxSplitChild").contents shouldContain "override fun item(): KxProvider"
+            // The invalid widening group is forced raw in both split class files: every
+            // per-declaration builder observes the same final (post-planner) context.
+            byName.getValue("KxSplitWBase").contents shouldContain "open fun widened(): MemorySegment"
+            byName.getValue("KxSplitWChild").contents shouldContain "override fun widened(): MemorySegment"
+            byName.getValue("KxSplitWBase").contents shouldNotContain "fun widened(): KxProvider"
+            byName.getValue("KxSplitWChild").contents shouldNotContain "fun widened(): KxProvider"
+            // The unaffected protocol is typed in its own split file.
+            byName.getValue("KxSplitProto").contents shouldContain "fun protoItem(): KxProvider"
+        }
+    }
+
 })
